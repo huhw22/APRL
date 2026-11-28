@@ -78,11 +78,14 @@ namespace aprl
     std::vector<Double>& hostHistoryForRemap(std::size_t index);
 #ifdef APRL_HAS_GPU
     void prepareGpuElectricResponse(EBFieldGrid& fields,std::uint64_t token);
+    bool hasResidentElectricBoundary(const EBFieldGrid&) const;
+    void applyResidentElectricBoundary(EBFieldGrid&,bool preview);
+    void undoResidentElectricBoundary(EBFieldGrid&);
     bool hasGpuElectricResponse() const;
     void applyGpuElectricResponse(EBFieldGrid& fields,bool commit);
     bool shiftGpuHistory(std::size_t index,std::size_t row,std::size_t layers);
     std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields, const EBElectricHaloView& halo,
-                                       const gpu::MagneticHostBox* hostBox=nullptr);
+                                       const gpu::MagneticHostBox* hostBox=nullptr,bool keepElectric=false);
 #endif
 
   private:

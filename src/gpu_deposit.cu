@@ -1,5 +1,7 @@
 #include "gpu_runtime.h"
 #include "gpu_deposit.h"
+#include "gpu_fields.h"
+#include "eb_field.h"
 #include "gpu_gather.h"
 #include "binomial_xz_segment.h"
 
@@ -504,6 +506,218 @@ std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
 }
 
 } // namespace
+
+namespace {
+
+// Split each wall face around the particle box so that a corner or a particle
+// overlapping the reference current receives only the *combined* native J.
+struct SourceBox { int lo[3],hi[3]; }; // half-open
+struct SourceRegion {
+  SourceBox box;
+  int component,nx,ny;
+  std::size_t first,end;
+};
+struct SourceLayout {
+  SourceRegion regions[27]{}; // 3 particle boxes + up to 6 pieces per wall
+  unsigned count=0;
+  std::size_t values=0;
+
+  void add(SourceBox box,int component,int nx,int ny) {
+    std::size_t n=1;
+    for (int d=0;d<3;++d) {
+      if (box.hi[d]<=box.lo[d]) return;
+      n*=static_cast<std::size_t>(box.hi[d]-box.lo[d]);
+    }
+    regions[count++]={box,component,nx,ny,values,values+n};
+    values+=n;
+  }
+  void wall(SourceBox box,const SourceBox& particles,int nx,int ny) {
+    SourceBox overlap;
+    for (int d=0;d<3;++d) {
+      overlap.lo[d]=std::max(box.lo[d],particles.lo[d]);
+      overlap.hi[d]=std::min(box.hi[d],particles.hi[d]);
+      if (overlap.lo[d]>=overlap.hi[d]) { add(box,2,nx,ny); return; }
+    }
+    for (int d=0;d<3;++d) {
+      SourceBox lower=box,upper=box;
+      lower.hi[d]=overlap.lo[d];
+      upper.lo[d]=overlap.hi[d];
+      add(lower,2,nx,ny); add(upper,2,nx,ny);
+      box.lo[d]=overlap.lo[d]; box.hi[d]=overlap.hi[d];
+    }
+  }
+};
+
+SourceLayout currentLayout(const EBFieldGrid& f,const CurrentCellBounds& cells,bool wall,
+                           unsigned cx,unsigned cy,bool interior) {
+  SourceLayout layout;
+  const YeeComponent* j[]={&f.jx(),&f.jy(),&f.jz()};
+  SourceBox particles[3]{};
+  for (int a=0;a<3;++a) {
+    const int n[]={int(j[a]->nx()),int(j[a]->ny()),int(j[a]->nz())};
+    SourceBox box={};
+    if (cells.occupied) for (int d=0;d<3;++d) {
+      // In y only the two native linear weights are used. In x/z the
+      // component parallel to that axis spans one fewer binomial node.
+      const bool smooth=d!=1;
+      const int edge=int(interior && d!=a);
+      box.lo[d]=std::max(edge,cells.first[d]-int(smooth));
+      box.hi[d]=std::min(n[d]-edge,cells.last[d]+1+int(smooth)+int(a!=d));
+    }
+    particles[a]=box;
+    if (a!=2 || !wall) continue;
+    const int x0=int(cx),x1=int(f.geometry().nx)-x0;
+    const int y0=int(cy),y1=int(f.geometry().ny)-y0;
+    for (int y:{y0,y1})
+      layout.wall({{x0,y,0},{x1+1,y+1,n[2]}},box,n[0],n[1]);
+    for (int x:{x0,x1})
+      layout.wall({{x,y0+1,0},{x+1,y1,n[2]}},box,n[0],n[1]);
+  }
+  // Keep the wall prefix stable when the bunch changes its stencil. Usually
+  // only the three trailing particle patches need a fresh upload on a trial.
+  for (int a=0;a<3;++a) layout.add(particles[a],a,int(j[a]->nx()),int(j[a]->ny()));
+  return layout;
+}
+
+SourceLayout hostSourceRegions(const SourceLayout& layout,const MagneticHostBox& host) {
+  SourceLayout patch;
+  for (unsigned i=0;i<layout.count;++i) {
+    const auto& r=layout.regions[i];auto b=r.box;
+    for (int d=0;d<3;++d) {
+      b.lo[d]=std::max(b.lo[d],int(host.first[d]));
+      b.hi[d]=std::min(b.hi[d],int(host.end[d]));
+    }
+    patch.add(b,r.component,r.nx,r.ny);
+  }
+  return patch;
+}
+
+template<class F>
+void sourceRows(const SourceLayout& layout,std::size_t first,std::size_t end,const F& visit) {
+  for (unsigned r=0;r<layout.count;++r) {
+    const auto& region=layout.regions[r];const auto& box=region.box;
+    const std::size_t width=box.hi[0]-box.lo[0],height=box.hi[1]-box.lo[1];
+    std::size_t from=std::max(first,region.first),limit=std::min(end,region.end);
+    if (from>=limit) continue;
+    const std::size_t row=(from-region.first)/width;
+    std::size_t x=(from-region.first)%width;
+    int y=box.lo[1]+int(row%height),z=box.lo[2]+int(row/height);
+    while (from<limit) {
+      const auto count=std::min(limit-from,width-x);
+      const auto at=(std::size_t(z)*region.ny+y)*region.nx+box.lo[0]+x;
+      visit(region.component,at,count,from-first);
+      from+=count; x=0;
+      if (++y==box.hi[1]) { y=box.lo[1]; ++z; }
+    }
+  }
+}
+
+struct ElectricPointers { double* component[3]; };
+__global__ void applySourceRegions(SourceLayout layout,ElectricPointers electric,
+                                   const double* current,std::size_t first,std::size_t end,double scale) {
+  const auto r=layout.regions[blockIdx.y];
+  const auto& box=r.box;
+  const unsigned width=box.hi[0]-box.lo[0],height=box.hi[1]-box.lo[1];
+  const auto begin=first>r.first ? first : r.first;
+  const auto stop=end<r.end ? end : r.end;
+  for (auto i=begin+blockIdx.x*blockDim.x+threadIdx.x;i<stop;i+=gridDim.x*blockDim.x) {
+    const double j=current[i-first];
+    if (j==0.) continue;
+    const auto local=i-r.first,row=local/width;
+    const auto at=((box.lo[2]+row/height)*r.ny+box.lo[1]+row%height)*r.nx+box.lo[0]+local%width;
+    electric.component[r.component][at]+=scale*j;
+  }
+}
+} // namespace
+
+namespace {
+struct SourceValues {
+  Buffer<double> device;
+  std::vector<double> last,packed;
+  double* acquire(std::size_t n) {
+    if (n>65536) return nullptr;
+    if (n>device.capacity()) {
+      if ((n-device.capacity())*sizeof(double)>availableDeviceBytes()) return nullptr;
+      try { device.resize(n); }
+      catch (const std::length_error&) { last.clear(); return nullptr; }
+      catch (const std::bad_alloc&) { last.clear(); return nullptr; }
+      last.clear();
+    }
+    return device.data();
+  }
+  // A positive reversal uses exactly the current from the negative update.
+  // Compare bytes so an intervening source, including a wall overlap, cannot
+  // silently reuse the previous J. Keep adjacent changed blocks in one copy.
+  void uploadChanged(std::size_t n) {
+    const auto send=[&](std::size_t first,std::size_t end) {
+      check(toDevice(device.data()+first,packed.data()+first,(end-first)*sizeof(double)),
+            "upload changed local conservative current");
+    };
+    if (last.size()!=n) send(0,n);
+    else {
+      std::size_t dirty=n;
+      for (std::size_t i=0;i<n;i+=256) {
+        const auto count=std::min<std::size_t>(256,n-i);
+        if (std::memcmp(last.data()+i,packed.data()+i,count*sizeof(double))) {
+          if (dirty==n) dirty=i;
+        } else if (dirty!=n) { send(dirty,i); dirty=n; }
+      }
+      if (dirty!=n) send(dirty,n);
+    }
+    last.swap(packed);
+  }
+};
+} // namespace
+
+void clearLocalCurrent(EBFieldGrid& f,const CurrentCellBounds& cells,bool wall,unsigned cx,unsigned cy) {
+  const auto layout=currentLayout(f,cells,wall,cx,cy,false);
+  double* j[]={f.jx().data(),f.jy().data(),f.jz().data()};
+  sourceRows(layout,0,layout.values,[&](int a,std::size_t at,std::size_t n,std::size_t) {
+    std::fill_n(j[a]+at,n,0.);
+  });
+}
+
+bool applyLocalCurrent(EBFieldGrid& f,const CurrentCellBounds& cells,bool wall,unsigned cx,unsigned cy,
+                       double scale,std::size_t& visited) {
+  const auto layout=currentLayout(f,cells,wall,cx,cy,true);
+  visited=layout.values;
+  double* e[]={f.ex().data(),f.ey().data(),f.ez().data()};
+  const double* j[]={f.jx().data(),f.jy().data(),f.jz().data()};
+  ElectricPointers electric;
+  const double* old[3];
+  const bool device=residentCowanElectric(f,electric.component,old);
+  if (!layout.values) return device;
+  MagneticHostBox host={};
+  const auto local=cowanElectricHostBox(f,host) ? hostSourceRegions(layout,host) : layout;
+  sourceRows(local,0,local.values,[&](int a,std::size_t at,std::size_t count,std::size_t) {
+    const auto* src=j[a]+at;
+    auto* dst=e[a]+at;
+    for (std::size_t i=0;i<count;++i) if (src[i]!=0.) dst[i]+=scale*src[i];
+  });
+  if (!device) return false;
+  static thread_local SourceValues values;
+  double* cached=values.acquire(layout.values);
+  std::size_t capacity=layout.values;
+  double* scratch=cached;
+  if (!cached) scratch=cowanElectricScratch(f,capacity);
+  if (!scratch || !capacity) throw std::logic_error("Missing conservative field scratch");
+  const auto tile=std::min<std::size_t>(capacity,65536);
+  values.packed.resize(std::min(tile,layout.values));
+  for (std::size_t first=0;first<layout.values;first+=tile) {
+    const auto n=std::min(tile,layout.values-first);
+    sourceRows(layout,first,first+n,[&](int a,std::size_t at,std::size_t count,std::size_t offset) {
+      const auto* src=j[a]+at;
+      if (count==1) values.packed[offset]=*src;
+      else std::copy_n(src,count,values.packed.data()+offset);
+    });
+    if (cached) values.uploadChanged(n);
+    else check(toDevice(scratch,values.packed.data(),n*sizeof(double)),"upload local conservative current");
+    const dim3 blocks(static_cast<unsigned>(std::min<std::size_t>(32,(n+127)/128)),layout.count);
+    applySourceRegions<<<blocks,128>>>(layout,electric,scratch,first,first+n,scale);
+    checkLaunch("apply local conservative current on the candidate field");
+  }
+  return device;
+}
 
 bool replayInteriorCurrent(const InteriorCurrentSnapshot& snapshot,
                            const DepositComponent (&current)[3],int nx,int ny) {

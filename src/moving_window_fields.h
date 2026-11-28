@@ -87,8 +87,11 @@ public:
 #ifdef APRL_HAS_GPU
   // The production caller has cleared J and excludes field injection between
   // Faraday and this preview. A zero token requests the ordinary field path.
+  // With electric residency the caller must keep the field and CPML memory
+  // under this boundary's ownership from preparation through undo and commit.
+  // Copying checkpoint histories is safe. Replacing them breaks the trial.
   std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields,const EBElectricHaloView& halo,
-                                     const gpu::MagneticHostBox* hostBox=nullptr);
+                                     const gpu::MagneticHostBox* hostBox=nullptr,bool keepElectric=false);
   bool installGpuVacuumCurl(EBFieldGrid& fields,std::uint64_t token);
 #endif
   void undoPreviewElectricBoundary(EBFieldGrid& fields);
@@ -107,7 +110,7 @@ public:
   // face average as the reference after completion of the interior half-cell.
   void setNewLayerCompletion(NewLayerCompletion completion,void* context,
                              bool centerNormalReference = false,
-                             bool electricOnly = false);
+                             bool electricOnly = false,bool normalInletOnly = false);
   using StageObserver = void (*)(void*, const char*, const EBFieldGrid&);
   void setStageObserver(StageObserver observer, void* context);
   using DiscreteObserver = void (*)(void*, const char*, const EBFieldGrid&,

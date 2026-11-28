@@ -174,6 +174,9 @@ public:
   using EBConvolutionalPML::prepareGpuVacuumCurl;
   using EBConvolutionalPML::prepareGpuElectricResponse;
   using EBConvolutionalPML::hasGpuElectricResponse;
+  using EBConvolutionalPML::hasResidentElectricBoundary;
+  using EBConvolutionalPML::applyResidentElectricBoundary;
+  using EBConvolutionalPML::undoResidentElectricBoundary;
   using EBConvolutionalPML::applyGpuElectricResponse;
   using EBConvolutionalPML::shiftGpuHistory;
 };
@@ -342,6 +345,76 @@ void checkPairedElectricCPML() {
     }
   }
   std::cout<<"Paired electric CPML preview, current-corrected commit, remap and host view agree\n";
+}
+
+// Exercise the exact preview subtraction at corners and in a thin domain
+// where opposite preview bands overlap. Include a nonzero moving inlet.
+void checkResidentElectric(unsigned ny) {
+  const EBGridGeometry g(19,ny,9,3.e-6,2.5e-6,2.e-6,2.e-6/SI::c,EBMaxwellSolver::CowanZ);
+  EBCPMLParameters p; p.cells[0]=3;p.cells[1]=2;
+  std::array<std::vector<double>,3> expected,preview;
+  for (unsigned mode=0;mode<2;++mode) {
+    EBFieldGrid f(g);prepareFields(f,0);
+    TestPairedPML boundary(g,g.nz,0,p,false,false);
+    for (unsigned h=0;h<12;++h) {
+      auto v=boundary.copyCheckpointHistory(h);
+      for (std::size_t i=0;i<v.size();++i) v[i]=std::sin(i*.031+h)*(h<6 ? .01 : .01/SI::c);
+      boundary.restoreCheckpointHistory(h,v);
+    }
+    std::array<std::vector<double>,6> planes;
+    const auto halo=makeHalos(f,3,0,planes);
+    const gpu::MagneticHostBox box={{1,1,0},{7,6,5}};
+    const auto token=boundary.prepareGpuVacuumCurl(f,halo,mode ? &box : nullptr,mode);
+    boundary.prepareGpuElectricResponse(f,token);
+    require(boundary.hasResidentElectricBoundary(f)==bool(mode),"Unexpected E residency");
+    gpu::finishElectricPreparation(f,token);
+    require(gpu::installCowanVacuumCurl(f,token),"Missing vacuum E");
+    auto all=fields(f);
+    auto inlet=[&]() {
+      for (unsigned a=0;a<2;++a) for (std::size_t i=0;i<all[a]->nx()*all[a]->ny();++i)
+        all[a]->data()[i]=.51+.002*i+a;
+    };
+    if (!mode) {
+      std::array<std::vector<double>,3> before;
+      for (unsigned a=0;a<3;++a) before[a].assign(all[a]->data(),all[a]->data()+all[a]->size());
+      boundary.applyGpuElectricResponse(f,false);inlet();
+      for (unsigned a=0;a<3;++a) {
+        preview[a].assign(all[a]->data(),all[a]->data()+all[a]->size());
+        for (std::size_t i=0;i<all[a]->size();++i)
+          all[a]->data()[i]-=preview[a][i]-before[a][i];
+      }
+      boundary.applyGpuElectricResponse(f,true);inlet();
+    } else {
+      inlet();boundary.applyResidentElectricBoundary(f,true);
+      for (unsigned a=0;a<3;++a) for (auto k=box.first[2];k<box.end[2];++k)
+        for (auto j=box.first[1];j<box.end[1];++j) for (auto i=box.first[0];i<box.end[0];++i) {
+          const auto index=(k*all[a]->ny()+j)*all[a]->nx()+i;
+          require(all[a]->data()[index]==preview[a][index],"Host candidate differs from boundary preview");
+        }
+      boundary.undoResidentElectricBoundary(f);inlet();boundary.applyResidentElectricBoundary(f,false);
+    }
+    for (unsigned a=0;a<3;++a) {
+      auto& c=*all[a];const auto n=c.nx()*c.ny();
+      std::vector<double> entry(n,.23+a);
+      if (!mode) {
+        std::copy_backward(c.data(),c.data()+c.size()-n,c.data()+c.size());
+        std::copy(entry.begin(),entry.end(),c.data());
+      } else require(gpu::shiftCowanElectric(f,a,entry.data(),true,p.cells[0],p.cells[1]),
+                     "Resident E shift was skipped");
+    }
+    // Model the host charge match at the central aperture using all retained
+    // Yee components. Only the newly inserted normal component is changed.
+    for (std::size_t j=p.cells[1]+1;j<g.ny-p.cells[1];++j)
+      for (std::size_t i=p.cells[0]+1;i<g.nx-p.cells[0];++i)
+        f.ez()(i,j,0)=f.ez()(i,j,1)+.125*(f.ex()(i,j,1)-f.ey()(i,j,1));
+    if (mode) {gpu::installCowanNormalInlet(f);gpu::materializeCowanMagnetic(f);}
+    for (unsigned a=0;a<3;++a) {
+      const auto& c=*all[a];
+      if (!mode) expected[a].assign(c.data(),c.data()+c.size());
+      else require(!std::memcmp(c.data(),expected[a].data(),c.size()*sizeof(double)),
+                   "Resident E window shift, boundary or inlet differs");
+    }
+  }
 }
 
 void checkResidentMagnetic() {
@@ -808,6 +881,8 @@ int main(int argc,char** argv)
     checkPairedCowan();
     checkPairedElectricCPML();
     checkResidentMagnetic();
+    checkResidentElectric(8);
+    checkResidentElectric(15);
     checkGather();
     checkDeposit();
     checkPotentials();

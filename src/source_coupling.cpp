@@ -27,6 +27,8 @@ struct ConservativeSourceCoupling::Impl {
  bool quintic=false,linearNotch=false,linearBinomial3=false,transverseXBinomial3=false,compact=false,oneWay=false;std::unique_ptr<longitudinal_shape::Current> shapedCurrent;
  bool wide()const{return quintic||linearNotch||linearBinomial3;}
 #ifdef APRL_HAS_GPU
+ bool localSource=false,wallSource=false;
+ unsigned long long localSourcePasses=0,deviceSourcePasses=0,localSourcePoints=0;
  // Scratch capacities survive fixed-point iterations and moving-window steps.
  std::vector<gpu::GatherChord> gatherChords;
  std::vector<std::size_t> gatherSlots;
@@ -115,6 +117,7 @@ void ConservativeSourceCoupling::reconfigurePartition(){auto& s=*impl_;
 void ConservativeSourceCoupling::begin(EBFieldGrid& f,const Vec& origin,const std::vector<RelativisticParticleSI>& p,unsigned cx,unsigned cy){auto& s=*impl_;s.cx=cx;s.cy=cy;s.fields=&f;s.origin=origin;s.old[0]=f.ex();s.old[1]=f.ey();s.old[2]=f.ez();s.oldHalo.exchange(f,s.comm,false,s.wide()?s.depth():1);if(s.wide()&&!s.shapedCurrent)s.shapedCurrent.reset(new longitudinal_shape::Current(f,s.comm,s.shape(),s.depth(),s.transverseXBinomial3,true));s.magneticHalo.exchange(f,s.comm,true,(s.linearNotch||s.linearBinomial3)?s.depth():1);s.index.clear();s.slots.clear();s.slots.reserve(p.size()+32);for(const auto& q:p){s.index.emplace(q.id,s.slots.size());s.slots.emplace_back();}s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();s.trialPushes=s.committedPushes=0;s.replay=false;
 #ifdef APRL_HAS_GPU
  s.predictorValid=false;
+ s.localSource=false;
  s.trialReady.clear();
  s.startsReady=false;
  s.ordinaryTrial=false;s.ordinaryResidualDone=false;s.ordinaryStepPushes=0;
@@ -164,6 +167,17 @@ void ConservativeSourceCoupling::exchangeCandidate(){
 #endif
 }
 #ifdef APRL_HAS_GPU
+void ConservativeSourceCoupling::enableLocalCurrent(bool referenceSurfaceCurrent) {
+  auto& s=*impl_;
+  s.localSource=s.size==1 && s.shapedCurrent && s.shapedCurrent->trackCurrentSupport();
+  s.wallSource=referenceSurfaceCurrent;
+}
+bool ConservativeSourceCoupling::clearLocalCurrent() {
+  auto& s=*impl_;
+  if (!s.localSource) return false;
+  gpu::clearLocalCurrent(*s.fields,s.shapedCurrent->currentSupport(),s.wallSource,s.cx,s.cy);
+  return true;
+}
 void ConservativeSourceCoupling::prepareDeviceStarts(const std::vector<RelativisticParticleSI>& particles,
     const SIFieldSourceSet& sources,const BoostFrameTransform& frame,double time,double dt,unsigned steps) {
   auto& s=*impl_;
@@ -432,6 +446,16 @@ void ConservativeSourceCoupling::prepareInitialGather(const std::vector<Relativi
 #endif
 void ConservativeSourceCoupling::swapElectric(){auto& s=*impl_;using std::swap;swap(s.fields->ex(),s.old[0]);swap(s.fields->ey(),s.old[1]);swap(s.fields->ez(),s.old[2]);}
 void ConservativeSourceCoupling::applyCurrentSource(Double sign){auto& s=*impl_;auto& f=*s.fields;const auto& g=f.geometry();YeeComponent* e[3]={&f.ex(),&f.ey(),&f.ez()};const YeeComponent* j[3]={&f.jx(),&f.jy(),&f.jz()};
+#ifdef APRL_HAS_GPU
+ if (s.localSource) {
+   ++s.localSourcePasses;
+   std::size_t visited=0;
+   if (gpu::applyLocalCurrent(f,s.shapedCurrent->currentSupport(),s.wallSource,s.cx,s.cy,
+                              sign*g.dt/SI::epsilon0,visited)) ++s.deviceSourcePasses;
+   s.localSourcePoints+=visited;
+   return;
+ }
+#endif
  for(unsigned a=0;a<3;++a){auto* dst=e[a]->data();const auto* current=j[a]->data();const auto nx=e[a]->nx(),ny=e[a]->ny(),nz=e[a]->nz();
 #pragma omp parallel for collapse(2) schedule(static)
   for(std::size_t k=0;k<nz;++k)for(std::size_t y=0;y<ny;++y)for(std::size_t x=0;x<nx;++x){const bool applied=a==0?(y>0&&y<g.ny&&!(k==0&&s.rank==0)&&!(k==g.nz&&s.rank+1==s.size)):(a==1?(x>0&&x<g.nx&&!(k==0&&s.rank==0)&&!(k==g.nz&&s.rank+1==s.size)):(x>0&&x<g.nx&&y>0&&y<g.ny));if(applied){const auto n=(k*ny+y)*nx+x;if(current[n]!=0.)dst[n]+=sign*g.dt/SI::epsilon0*current[n];}}
@@ -800,6 +824,8 @@ void ConservativeSourceCoupling::close(std::size_t step){auto& s=*impl_;
    <<"GPU trial rows read for limited deposit scratch on rank "<<s.rank<<": "<<s.limitedDepositRows<<'\n'
    <<"GPU endpoint-only committed particles on rank "<<s.rank<<": "<<s.endpointReplayRows<<'\n'
    <<"GPU committed particles reusing converged current on rank "<<s.rank<<": "<<s.reusedCurrentRows<<'\n';
+ if(gpu::enabled()) std::cout<<"Local electric source updates on rank "<<s.rank<<": "<<s.localSourcePasses
+    <<", on GPU: "<<s.deviceSourcePasses<<", component visits: "<<s.localSourcePoints<<'\n';
  if(gpu::enabled()) std::cout<<"GPU reduced residual particles on rank "<<s.rank<<": "<<s.reducedResidualRows<<'\n';
  if(gpu::enabled()) std::cout<<"GPU resident residual chords on rank "<<s.rank<<": "<<s.residentGatherChords<<'\n';
 #endif

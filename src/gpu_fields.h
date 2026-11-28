@@ -19,6 +19,13 @@ namespace aprl
     void materializeCowanMagnetic(EBFieldGrid&);
     void abandonCowanMagnetic(EBFieldGrid&) noexcept;
     bool residentCowanMagnetic(const EBFieldGrid&,const double* (&values)[3]);
+    bool residentCowanElectric(const EBFieldGrid&,double* (&candidate)[3],const double* (&old)[3]);
+    bool cowanElectricHostBox(const EBFieldGrid&,MagneticHostBox&);
+    double* cowanElectricScratch(const EBFieldGrid&,std::size_t& capacity);
+    void refreshCowanElectricPatch(EBFieldGrid&);
+    bool shiftCowanElectric(EBFieldGrid&,unsigned component,const double* inlet,bool normalCompletion,
+                            std::size_t cpmlX,std::size_t cpmlY);
+    void installCowanNormalInlet(EBFieldGrid&);
     bool shiftCowanMagnetic(EBFieldGrid&,unsigned component,const double* inlet);
 
     struct CPMLPlane {
@@ -43,7 +50,7 @@ namespace aprl
       struct Storage;
       std::unique_ptr<Storage> storage_;
       friend std::uint64_t prepareCowanVacuumCurl(EBFieldGrid&,const EBElectricHaloView&,
-                                  const MagneticCPMLTerm (&)[6],MagneticCPMLMemory*,const MagneticHostBox*);
+                                  const MagneticCPMLTerm (&)[6],MagneticCPMLMemory*,const MagneticHostBox*,bool);
     };
 
     // The conservative replay previews a boundary before applying it to the
@@ -53,7 +60,10 @@ namespace aprl
       ElectricCPMLResponse();
       ~ElectricCPMLResponse();
       bool prepare(EBFieldGrid&,std::uint64_t,const MagneticCPMLTerm (&terms)[6],
-                   std::vector<double>& signedCorrections);
+                   std::vector<double>& signedCorrections,const std::size_t* sideCells=nullptr);
+      bool onDevice(const EBFieldGrid&) const;
+      void applyBoundary(EBFieldGrid&,bool preview);
+      void undoBoundary(EBFieldGrid&);
       void commit();
       void download(unsigned term,double* host,std::size_t count) const;
       void shiftWindow(unsigned term,std::size_t row,std::size_t layers);
@@ -68,7 +78,8 @@ namespace aprl
     // across each window shift. With no box the entire host B is current.
     std::uint64_t prepareCowanVacuumCurl(EBFieldGrid& fields, const EBElectricHaloView& halo,
                                         const MagneticCPMLTerm (&terms)[6],MagneticCPMLMemory* histories,
-                                        const MagneticHostBox* hostBox=nullptr);
+                                        const MagneticHostBox* hostBox=nullptr,bool keepElectric=false);
+    void finishElectricPreparation(EBFieldGrid&,std::uint64_t token);
     bool installCowanVacuumCurl(EBFieldGrid& fields, std::uint64_t token);
 
     void advanceMagneticCowan(EBFieldGrid& fields, const EBElectricHaloView& halo);

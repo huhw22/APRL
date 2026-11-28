@@ -460,7 +460,7 @@ namespace aprl
 
 #ifdef APRL_HAS_GPU
   std::uint64_t EBConvolutionalPML::prepareGpuVacuumCurl(
-      EBFieldGrid& fields, const EBElectricHaloView& halo,const gpu::MagneticHostBox* hostBox) {
+      EBFieldGrid& fields, const EBElectricHaloView& halo,const gpu::MagneticHostBox* hostBox,bool keepElectric) {
     gpu::MagneticCPMLTerm terms[6];
     for (unsigned component=0;component<3;++component) {
       for (unsigned side=0;side<2;++side) {
@@ -472,7 +472,9 @@ namespace aprl
     }
     if (!impl_->magneticReferenceEscaped && !impl_->deviceHistory)
       impl_->deviceHistory.reset(new gpu::MagneticCPMLMemory);
-    return gpu::prepareCowanVacuumCurl(fields,halo,terms,impl_->deviceHistory.get(),hostBox);
+    keepElectric=keepElectric && !impl_->electricReferenceEscaped && !impl_->parameters.cells[2] &&
+                 !impl_->lowerZPhysical && !impl_->upperZPhysical;
+    return gpu::prepareCowanVacuumCurl(fields,halo,terms,impl_->deviceHistory.get(),hostBox,keepElectric);
   }
   void EBConvolutionalPML::prepareGpuElectricResponse(EBFieldGrid& fields,std::uint64_t token) {
     if (!token || impl_->electricReferenceEscaped || impl_->parameters.cells[2] ||
@@ -486,15 +488,30 @@ namespace aprl
     }
     if (!impl_->electricDeviceHistory) {
       std::unique_ptr<gpu::ElectricCPMLResponse> pending(new gpu::ElectricCPMLResponse);
-      if (!pending->prepare(fields,token,terms,impl_->electricCorrections)) return;
+      if (!pending->prepare(fields,token,terms,impl_->electricCorrections,impl_->parameters.cells)) return;
       impl_->electricDeviceHistory=std::move(pending);
-    } else if (!impl_->electricDeviceHistory->prepare(fields,token,terms,impl_->electricCorrections)) {
+    } else if (!impl_->electricDeviceHistory->prepare(fields,token,terms,impl_->electricCorrections,impl_->parameters.cells)) {
       return;
     }
     impl_->electricPrepared=true;
   }
   bool EBConvolutionalPML::hasGpuElectricResponse() const { return impl_->electricPrepared; }
+  bool EBConvolutionalPML::hasResidentElectricBoundary(const EBFieldGrid& f) const {
+    return impl_->electricPrepared && impl_->electricDeviceHistory->onDevice(f);
+  }
+  void EBConvolutionalPML::applyResidentElectricBoundary(EBFieldGrid& f,bool preview) {
+    impl_->electricDeviceHistory->applyBoundary(f,preview);
+    if (!preview) {
+      impl_->electricDeviceHistory->commit();
+      impl_->electricPrepared=false;
+    }
+  }
+  void EBConvolutionalPML::undoResidentElectricBoundary(EBFieldGrid& f) {
+    impl_->electricDeviceHistory->undoBoundary(f);
+  }
   void EBConvolutionalPML::applyGpuElectricResponse(EBFieldGrid& fields,bool commit) {
+    if (hasResidentElectricBoundary(fields))
+      throw std::logic_error("Resident electric boundary requires a device preview or commit");
     std::size_t offset=0;
     for (unsigned t=0;t<6;++t) {
       const unsigned comp=t/2, axis=(comp+1+t%2)%3;

@@ -551,6 +551,9 @@ namespace aprl
       !inletConstraintProbe && !fieldStageAudit && !gridWorkAudit && !discreteLedger &&
       !particleWorkGeometry_;
     MagneticHostScope magneticHost{keepMagnetic ? fields_.get() : nullptr};
+    const bool keepElectric=keepMagnetic && !config_.mesh.oneWaySourceDiagnostic &&
+      !ParticleForceProbe::enabled() && !std::getenv("APRL_PARTICLE_MOMENTUM_PROBE") &&
+      !std::getenv("APRL_SOURCE_EXIT_AUDIT");
 #endif
     while (timeBoxSI_ < totalTimeBoxSI_)
       {
@@ -590,7 +593,8 @@ namespace aprl
               const bool useBox=keepMagnetic && magneticParticleBox(
                 particles_,localOriginBox_,localGeometry_,particleSubsteps_,box);
               preparedVacuumCurl=movingWindow_->fields->prepareGpuVacuumCurl(
-                *fields_,physicalHalo,useBox ? &box : nullptr);
+                *fields_,physicalHalo,useBox ? &box : nullptr,
+                useBox && keepElectric && pmlCarriers_.empty() && retirementCarriers_.empty());
             }
 #endif
             if (!preparedVacuumCurl) halo_->advanceMagnetic(*fields_, physicalHalo);

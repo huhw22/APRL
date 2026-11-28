@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace aprl { namespace gpu {
+namespace aprl { class EBFieldGrid; namespace gpu {
 
 // Bound device sorting scratch independently of the number of particles per rank.
 constexpr std::size_t maximumDepositBatch = 32768;
@@ -60,6 +60,25 @@ struct InteriorCurrentSnapshot {
 
 bool replayInteriorCurrent(const InteriorCurrentSnapshot&,const DepositComponent (&current)[3],
                            int nx,int ny);
+
+// Native cell indices (inclusive) whose F3 stencils contributed to J.
+struct CurrentCellBounds {
+  int first[3]{},last[3]{};
+  bool occupied=false;
+  void include(const int* low,const int* high) {
+    for (int a=0;a<3;++a) {
+      if (!occupied || low[a]<first[a]) first[a]=low[a];
+      if (!occupied || high[a]>last[a]) last[a]=high[a];
+    }
+    occupied=true;
+  }
+};
+
+// Only for a single rank with all sources accounted for by the F3 deposit
+// and, optionally, the transverse reference-current perimeter.
+void clearLocalCurrent(EBFieldGrid&,const CurrentCellBounds&,bool wall,unsigned cx,unsigned cy);
+bool applyLocalCurrent(EBFieldGrid&,const CurrentCellBounds&,bool wall,unsigned cx,unsigned cy,
+                       double scale,std::size_t& visited);
 
 // The caller has certified all rows in this range as native interior orbits
 // and supplies enclosing cell indices. False leaves this range unapplied.

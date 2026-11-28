@@ -101,6 +101,8 @@ class Current {
  gpu::ResidentOrbits residentOrbits_{};
  gpu::DepositGeometry depositGeometry_{};
  gpu::InteriorCurrentSnapshot committedCurrent_;
+ gpu::CurrentCellBounds sourceBounds_;
+ bool trackSource_=false;
  unsigned long long residentSegments_=0;
  std::size_t queuedSegments() const { return references_.empty()?pending_.size():references_.size(); }
  void deviceComponents(gpu::DepositComponent (&current)[3]) {
@@ -159,6 +161,7 @@ class Current {
    if(cell[2]+2<-(rank_>0?static_cast<long long>(depth):0LL) ||
       cell[2]-1>static_cast<long long>(g.nz)+(rank_+1<size_?depth:0))continue;
    for(unsigned a=0;a<3;++a)part.cell[a]=static_cast<int>(cell[a]);
+   if (trackSource_) sourceBounds_.include(part.cell,part.cell);
    if (!references_.empty()) references_.push_back(gpu::nativeSegmentBit|static_cast<unsigned>(pending_.size()));
    pending_.push_back(part);
    // Bound radix-sort storage per rank when a large bunch occupies one slab.
@@ -227,6 +230,12 @@ public:
  }
 #ifdef APRL_HAS_GPU
  unsigned long long residentSegments() const { return residentSegments_; }
+ bool trackCurrentSupport() {
+  sourceBounds_={};
+  trackSource_=batchOnDevice_ && size_==1;
+  return trackSource_;
+ }
+ const gpu::CurrentCellBounds& currentSupport() const { return sourceBounds_; }
 
  bool depositResidentBatch(const gpu::ResidentOrbits& orbits,const FieldVector<Double>& origin,
                            const int (&low)[3],const int (&high)[3],
@@ -247,6 +256,7 @@ public:
   if (!gpu::depositOrbitBatch(orbits,first,count,geometry,low,high,current,
                               static_cast<int>(g.nx),static_cast<int>(g.ny),segments,
                               keepForReplay ? &committedCurrent_ : nullptr)) return false;
+  if (trackSource_) sourceBounds_.include(low,high);
   residentSegments_+=segments;
   return true;
  }
@@ -259,6 +269,7 @@ public:
   const auto& g=f_.geometry();
   const bool applied=gpu::replayInteriorCurrent(committedCurrent_,current,
                                                static_cast<int>(g.nx),static_cast<int>(g.ny));
+  if (trackSource_ && applied) sourceBounds_.include(committedCurrent_.low,committedCurrent_.high);
   committedCurrent_.outgoing.clear();
   return applied;
  }
@@ -297,6 +308,7 @@ public:
   chord.charge=charge; chord.row=static_cast<unsigned>(row);
   const unsigned key=static_cast<unsigned>(hostChords_.size())*4;
   hostChords_.push_back(chord);
+  if (trackSource_) sourceBounds_.include(low,high);
   for (unsigned interval=0;interval<intervals;++interval) references_.push_back(key+interval);
   if (queuedSegments()==gpu::maximumDepositBatch) flushDevice();
   return true;
@@ -305,7 +317,7 @@ public:
  YeeComponent& component(unsigned a){return a==0?f_.jx():(a==1?f_.jy():f_.jz());}
  void clear(){
 #ifdef APRL_HAS_GPU
-  pending_.clear(); references_.clear(); hostChords_.clear();
+  pending_.clear(); references_.clear(); hostChords_.clear(); sourceBounds_={};
 #endif
   for(unsigned a=0;a<3;++a){std::fill(lower_[a].begin(),lower_[a].end(),0.);std::fill(upper_[a].begin(),upper_[a].end(),0.);}}
  unsigned deposit(const FieldVector<Double>& origin,const FieldVector<Double>& begin,const FieldVector<Double>& end,double charge){const auto& g=f_.geometry();

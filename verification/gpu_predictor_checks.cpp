@@ -1,5 +1,6 @@
 #include "gpu_runtime.h"
 #include "gpu_gather.h"
+#include "gpu_fields.h"
 #include "longitudinal_shape.h"
 #include "runtime_util.h"
 #include "source_coupling.h"
@@ -13,6 +14,66 @@
 
 namespace {
 using namespace aprl;
+
+// Two independent ranks each exercise the single-grid source update, including
+// a particle crossing a wall corner and clipped Yee nodes at the outer faces.
+void checkLocalElectricSource(bool wide) {
+  if (setenv("APRL_USE_GPU","1",1)!=0) throw std::runtime_error("Cannot select GPU");
+  const EBGridGeometry g(wide?37:13,wide?34:15,wide?27:11,1.,1.,1.,1./SI::c,EBMaxwellSolver::CowanZ);
+  for (bool device:{false,true}) {
+    EBFieldGrid field(g),reference(g);
+    gpu::MagneticCPMLTerm terms[6]={};
+    gpu::MagneticCPMLMemory magnetic;
+    gpu::ElectricCPMLResponse response;
+    const std::size_t sides[]={2,2};
+    if (device) {
+      const gpu::MagneticHostBox patch={{0,0,0},{5,5,5}};
+      const auto token=gpu::prepareCowanVacuumCurl(field,EBElectricHaloView(),terms,&magnetic,&patch,true);
+      std::vector<double> corrections;
+      if (!response.prepare(field,token,terms,corrections,sides) || !response.onDevice(field) ||
+          !gpu::installCowanVacuumCurl(field,token)) throw std::runtime_error("Missing resident electric pair");
+    }
+    const int low[]={-1,0,-1},high[]={wide?34:3,wide?31:4,wide?24:5};
+    gpu::CurrentCellBounds cells; cells.include(low,high);
+    YeeComponent* current[]={&field.jx(),&field.jy(),&field.jz()};
+    YeeComponent* expected[]={&reference.ex(),&reference.ey(),&reference.ez()};
+    for (int a=0;a<3;++a) {
+      auto& j=*current[a];
+      for (std::size_t z=0;z<j.nz();++z) for (std::size_t y=0;y<j.ny();++y)
+        for (std::size_t x=0;x<j.nx();++x) {
+          const bool beam=x<=std::size_t(high[0]+1+(a!=0)) && y<=std::size_t(high[1]+(a!=1))
+                          && z<=std::size_t(high[2]+1+(a!=2));
+          const bool wall=a==2 && x>=2 && x<=g.nx-2 && y>=2 && y<=g.ny-2 &&
+                          (x==2 || x==g.nx-2 || y==2 || y==g.ny-2);
+          j(x,y,z)=(beam ? .25*(1+x+y+z) : 0.)+(wall ? -.1875*(2+x+z) : 0.);
+        }
+    }
+    for (double scale:{-.375,.375,-.375}) {
+      if (scale>0.) (*current[2])(2,2,1)+=.25;
+      std::size_t visited=0;
+      if (gpu::applyLocalCurrent(field,cells,true,2,2,scale,visited)!=device ||
+          !visited || (wide && visited<=65536) || visited>=field.ex().size()+field.ey().size()+field.ez().size())
+        throw std::runtime_error("Local source visited unexpected field layout");
+      for (int a=0;a<3;++a) {
+        auto& e=*expected[a]; const auto& j=*current[a];
+        for (std::size_t z=0;z<e.nz();++z) for (std::size_t y=0;y<e.ny();++y)
+          for (std::size_t x=0;x<e.nx();++x)
+            if ((a==0 || (x>0 && x<g.nx)) && (a==1 || (y>0 && y<g.ny)) &&
+                (a==2 || (z>0 && z<g.nz)) && j(x,y,z)!=0.) e(x,y,z)+=scale*j(x,y,z);
+      }
+    }
+    const YeeComponent* got[]={&field.ex(),&field.ey(),&field.ez()};
+    for (int a=0;a<3;++a) for (int z=0;z<5;++z) for (int y=0;y<5;++y) for (int x=0;x<5;++x)
+      if ((*got[a])(x,y,z)!=(*expected[a])(x,y,z))
+        throw std::runtime_error("Host particle patch missing local electric source");
+    gpu::materializeCowanMagnetic(field);
+    gpu::clearLocalCurrent(field,cells,true,2,2);
+    for (int a=0;a<3;++a)
+      if (std::memcmp(got[a]->data(),expected[a]->data(),got[a]->size()*sizeof(double)) ||
+          std::any_of(current[a]->data(),current[a]->data()+current[a]->size(),[](double v){return v!=0.;}))
+        throw std::runtime_error("Local current clear or overlapping electric source differs from full grid");
+  }
+}
 
 struct Result {
   std::vector<long double> values;
@@ -365,6 +426,8 @@ int main(int argc,char** argv) {
     checkResidentCurrent(argv[1],rank);
     const auto budget=std::getenv("APRL_GPU_MEMORY_LIMIT_MIB");
     if (!budget || std::string(budget)!="4") {
+      checkLocalElectricSource(false);
+      checkLocalElectricSource(true);
       for (bool side:{false,true}) {
         const auto reference=certifiedTrial(false,side,false,argv[1],rank);
         for (bool fallback:{false,true})

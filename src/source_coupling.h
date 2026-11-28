@@ -26,6 +26,8 @@ public:
   void setReplay(bool enabled,bool endpointsOnly=false);
   void exchangeCandidate();
 #ifdef APRL_HAS_GPU
+  void enableLocalCurrent(bool referenceSurfaceCurrent);
+  bool clearLocalCurrent();
   // Prefetch full-step fields for local active particles after exchanging
   // the first candidate. A matching push consumes the prediction.
   void prepareDeviceStarts(const std::vector<RelativisticParticleSI>&,const SIFieldSourceSet&,

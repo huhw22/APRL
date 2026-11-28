@@ -19,7 +19,7 @@ public:
       const std::size_t guards[3],double solverBeta,const std::string& workFile,bool transverseXBinomial3=false);
   ~TransverseReferenceCurrent();
   void apply(EBFieldGrid& fields,std::ptrdiff_t sourceOffset,std::size_t step,
-             double translationBeta,bool collectWork);
+             double translationBeta,bool collectWork,bool reuseWithinStep=false);
   Work finish(const EBFieldGrid& fields);
   void close();
   std::size_t memoryBytes() const;

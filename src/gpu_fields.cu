@@ -42,7 +42,12 @@ namespace
     Buffer<CPMLPlane> planes;
     Buffer<double> history;
     EBFieldGrid* magneticGrid = nullptr;
-    std::vector<double> hostMagneticPatch;
+    std::vector<double> hostPatch;
+    EBFieldGrid* electricGrid = nullptr;
+    MagneticHostBox electricBox{};
+    Buffer<double> electricWork;
+    bool requestElectric = false;
+    std::uint64_t electricToken=0;
     const EBFieldGrid* preparedGrid = nullptr;
     std::uint64_t revision = 0;
   };
@@ -54,6 +59,14 @@ namespace
     // Ordinary field calls invalidate the preceding paired-step token.
     static thread_local FieldWorkspace storage;
     return storage;
+  }
+
+  bool reserveOptional(Buffer<double>& buffer,std::size_t count) {
+    if (count<=buffer.capacity()) return true;
+    if (count-buffer.capacity()>availableDeviceBytes()/sizeof(double)) return false;
+    try { buffer.resize(count);return true; }
+    catch (const std::bad_alloc&) { return false; }
+    catch (const std::length_error&) { return false; }
   }
 
   Lattice copyToDevice(const YeeComponent& field, Buffer<double>& buffer)
@@ -231,7 +244,11 @@ namespace
     CowanWeights w={{c.alpha[0],c.alpha[1],c.alpha[2]}, {c.beta[0],c.beta[1],c.beta[2]},
                     {c.deltaYZ,c.deltaZX,c.deltaXY}};
     for (int d=0;d<3;++d) {
-      electric[d]=copyToDevice(*ef[d],storage.e[d]);
+      const auto& native=*ef[d];
+      if (storage.electricGrid==&fields)
+        electric[d]={storage.e[d].data(),static_cast<std::ptrdiff_t>(native.nx()),
+                     static_cast<std::ptrdiff_t>(native.ny()),static_cast<std::ptrdiff_t>(native.nz())};
+      else electric[d]=copyToDevice(native,storage.e[d]);
       padded[d]=padComponent(electric[d],d,lo[d],hi[d],storage);
       if (storage.magneticGrid==&fields) {
         const auto& c=*bf[d];
@@ -264,38 +281,37 @@ namespace
     }
   }
 
-  void copyMagneticPatch(EBFieldGrid& fields,FieldWorkspace& storage,const Lattice (&b)[3],
-                         const MagneticHostBox& requested) {
-    YeeComponent* bf[]={&fields.bx(),&fields.by(),&fields.bz()};
-    for (unsigned a=0;a<3;++a) {
-      const auto& c=*bf[a];
-      const std::size_t dimensions[]={c.nx(),c.ny(),c.nz()};
-      MagneticHostBox box=requested;
-      for (int d=0;d<3;++d) {
-        box.end[d]=std::min(box.end[d],dimensions[d]);
-        box.first[d]=std::min(box.first[d],box.end[d]);
-      }
-      const auto width=box.end[0]-box.first[0],height=box.end[1]-box.first[1];
-      const auto count=width*height*(box.end[2]-box.first[2]);
-      if (!count) continue;
-      if (count>=c.size()/2) {
-        storage.b[a].download(bf[a]->data(),c.size());
-        continue;
-      }
-      // The padded first E stencil is dead after Faraday and its magnetic
-      // CPML corrections, and can hold any single native magnetic component.
-      auto& scratch=storage.scratch[0];
-      packMagneticPatch<<<blocks(count),threads>>>(b[a],box,width,height,count,scratch.data());
-      checkLaunch("pack magnetic samples for host particle gathers");
-      storage.hostMagneticPatch.resize(count);
-      scratch.download(storage.hostMagneticPatch.data(),count);
-      const double* src=storage.hostMagneticPatch.data();
-      for (auto k=box.first[2];k<box.end[2];++k)
-        for (auto j=box.first[1];j<box.end[1];++j) {
-          std::copy_n(src,width,bf[a]->data()+(k*c.ny()+j)*c.nx()+box.first[0]);
-          src+=width;
-        }
+  // GPU-owned fields retain only the host samples reachable this step. The
+  // clipped box also serves E's old and candidate levels and inlet aperture.
+  void copyNativePatch(YeeComponent& c,Buffer<double>& native,Buffer<double>& scratch,
+                       std::vector<double>& host,MagneticHostBox box) {
+    const std::size_t dimensions[]={c.nx(),c.ny(),c.nz()};
+    for (int d=0;d<3;++d) {
+      box.end[d]=std::min(box.end[d],dimensions[d]);
+      box.first[d]=std::min(box.first[d],box.end[d]);
     }
+    const auto width=box.end[0]-box.first[0],height=box.end[1]-box.first[1];
+    const auto count=width*height*(box.end[2]-box.first[2]);
+    if (!count) return;
+    if (count>=c.size()/2 || count>scratch.capacity()) {
+      native.download(c.data(),c.size());
+      return;
+    }
+    const Lattice lattice={native.data(),static_cast<std::ptrdiff_t>(c.nx()),
+                            static_cast<std::ptrdiff_t>(c.ny()),static_cast<std::ptrdiff_t>(c.nz())};
+    packMagneticPatch<<<blocks(count),threads>>>(lattice,box,width,height,count,scratch.data());
+    checkLaunch("pack native field samples for host");
+    host.resize(count);
+    scratch.download(host.data(),count);
+    const double* src=host.data();
+    for (auto k=box.first[2];k<box.end[2];++k)
+      for (auto j=box.first[1];j<box.end[1];++j) {
+        std::copy_n(src,width,c.data()+(k*c.ny()+j)*c.nx()+box.first[0]);
+        src+=width;
+      }
+  }
+  __global__ void copyNative(const double* from,double* to,std::size_t count) {
+    for (auto i=firstCell();i<count;i+=cellStride()) to[i]=from[i];
   }
 
   void copyElectricToHost(EBFieldGrid& fields,FieldWorkspace& storage) {
@@ -370,10 +386,68 @@ namespace {
   }
 }
 
+namespace {
+  // Pack the same union of boundary rows as the CPU reversible preview,
+  // including the lower tangential inlet and overlapping transverse corners.
+  struct ElectricBand {
+    std::size_t nx,ny,loX,midX,loY,midY,edgePlane,inlet,count;
+    ElectricBand(const YeeComponent& c,unsigned a,const std::size_t* cells) {
+      nx=c.nx();ny=c.ny();
+      loX=std::min(nx,cells[0]+3);loY=std::min(ny,cells[1]+3);
+      midX=nx-loX>loX ? nx-loX-loX : 0;
+      midY=ny-loY>loY ? ny-loY-loY : 0;
+      edgePlane=nx*ny-midX*midY;
+      inlet=a<2 ? nx*ny : 0;
+      count=inlet+(c.nz()-(inlet!=0))*edgePlane;
+    }
+    __device__ std::size_t index(std::size_t p) const {
+      if (p<inlet) return p;
+      p-=inlet;
+      const auto k=p/edgePlane+(inlet!=0),row=p%edgePlane;
+      const auto middleStart=loY*nx,middleEnd=middleStart+midY*(nx-midX);
+      if (row<middleStart) return k*nx*ny+row;
+      if (row>=middleEnd) return k*nx*ny+row+midX*midY;
+      const auto q=row-middleStart,edge=nx-midX;
+      const auto j=loY+q/edge,col=q%edge;
+      return (k*ny+j)*nx+col+(col>=loX ? midX : 0);
+    }
+  };
+  enum class BandOperation { Save, Preview, Commit, Undo };
+  template<BandOperation op>
+  __global__ void boundaryValues(double* field,ElectricBand band,double* delta,
+                                 const double* inlet,unsigned axis) {
+    for (auto p=firstCell();p<band.count;p+=cellStride()) {
+      const auto n=band.index(p);
+      if (op==BandOperation::Save) { delta[p]=field[n];continue; }
+      if (op==BandOperation::Undo) { field[n]-=delta[p];continue; }
+      const auto i=n%band.nx,j=(n/band.nx)%band.ny;
+      if (p<band.inlet) field[n]=inlet[n];
+      else if ((axis!=0 && (i==0 || i+1==band.nx)) ||
+               (axis!=1 && (j==0 || j+1==band.ny))) field[n]=0.;
+      if (op==BandOperation::Preview) delta[p]=field[n]-delta[p];
+    }
+  }
+
+  __global__ void addElectricResponse(Lattice e,unsigned component,unsigned axis,
+                    const CPMLPlane* planes,const double* corrections,std::size_t count) {
+    const auto row=axis==0 ? e.ny : e.nx;
+    const auto crossSection=row*e.nz;
+    for (auto p=firstCell();p<count;p+=cellStride()) {
+      const auto plane=planes[p/crossSection].index,cross=p%crossSection;
+      const auto i=axis==0 ? plane : cross%row,j=axis==1 ? plane : cross%row;
+      if ((component!=0 && (i==0 || i+1==static_cast<std::size_t>(e.nx))) ||
+          (component!=1 && (j==0 || j+1==static_cast<std::size_t>(e.ny)))) continue;
+      e.values[e.index(i,j,cross/row)]+=corrections[p];
+    }
+  }
+}
+
 struct ElectricCPMLResponse::Storage {
   Buffer<double> histories[2][6];
   Buffer<CPMLPlane> planes[6];
-  Buffer<double> corrections;
+  Buffer<double> corrections,previewDelta[3];
+  std::size_t cells[2]{};
+  bool deviceBoundary=false;
   unsigned current=0;
   bool loaded=false;
 };
@@ -381,7 +455,7 @@ struct ElectricCPMLResponse::Storage {
 ElectricCPMLResponse::ElectricCPMLResponse() : storage_(new Storage) {}
 ElectricCPMLResponse::~ElectricCPMLResponse()=default;
 bool ElectricCPMLResponse::prepare(EBFieldGrid& f,std::uint64_t token,
-                                   const MagneticCPMLTerm (&terms)[6],std::vector<double>& host) {
+                                   const MagneticCPMLTerm (&terms)[6],std::vector<double>& host,const std::size_t* sideCells) {
   auto& work=workspace();
   if (!token || work.preparedGrid!=&f || token!=work.revision) return false;
   auto& data=*storage_;
@@ -434,9 +508,69 @@ bool ElectricCPMLResponse::prepare(EBFieldGrid& f,std::uint64_t token,
     checkLaunch("electric CPML response");
     offset+=count;
   }
-  host.resize(total);
-  data.corrections.download(host.data(),total);
+  data.deviceBoundary=false;
+  if (work.requestElectric && sideCells) {
+    bool ready=true;
+    for (unsigned a=0;a<3 && ready;++a)
+      ready=reserveOptional(data.previewDelta[a],ElectricBand(*ef[a],a,sideCells).count);
+    if (ready) {
+      std::copy_n(sideCells,2,data.cells);
+      data.deviceBoundary=true;
+      work.electricGrid=&f;
+      work.electricToken=token;
+    } else for (auto& buffer:data.previewDelta) buffer.clear();
+  }
+  if (!data.deviceBoundary) {
+    host.resize(total);
+    data.corrections.download(host.data(),total);
+  }
   return true;
+}
+bool ElectricCPMLResponse::onDevice(const EBFieldGrid& f) const {
+  if (storage_->deviceBoundary && workspace().electricGrid!=&f)
+    throw std::logic_error("Resident electric boundary lost its field before commit");
+  return storage_->deviceBoundary;
+}
+void ElectricCPMLResponse::applyBoundary(EBFieldGrid& f,bool preview) {
+  auto& data=*storage_;auto& w=workspace();
+  const YeeComponent* components[]={&f.ex(),&f.ey(),&f.ez()};
+  std::size_t offset=0;
+  for (unsigned a=0;a<3;++a) {
+    const auto& c=*components[a];
+    const Lattice e={w.e[a].data(),static_cast<std::ptrdiff_t>(c.nx()),
+                     static_cast<std::ptrdiff_t>(c.ny()),static_cast<std::ptrdiff_t>(c.nz())};
+    const ElectricBand band(c,a,data.cells);
+    auto* delta=data.previewDelta[a].data();
+    if (preview) {
+      boundaryValues<BandOperation::Save><<<blocks(band.count),threads>>>(e.values,band,delta,nullptr,a);
+      checkLaunch("save electric boundary before preview");
+    }
+    for (unsigned side=0;side<2;++side) {
+      const unsigned t=2*a+side,axis=(a+1+side)%3;
+      const auto n=data.histories[data.current][t].capacity();
+      if (!n) continue;
+      addElectricResponse<<<blocks(n),threads>>>(e,a,axis,data.planes[t].data(),data.corrections.data()+offset,n);
+      checkLaunch("apply electric CPML response on device");
+      offset+=n;
+    }
+    if (a<2) w.lower[a].upload(c.data(),band.inlet);
+    if (preview)
+      boundaryValues<BandOperation::Preview><<<blocks(band.count),threads>>>(e.values,band,delta,w.lower[a].data(),a);
+    else
+      boundaryValues<BandOperation::Commit><<<blocks(band.count),threads>>>(e.values,band,delta,w.lower[a].data(),a);
+    checkLaunch("enforce transverse PEC and moving inlet");
+  }
+  if (preview) refreshCowanElectricPatch(f);
+}
+void ElectricCPMLResponse::undoBoundary(EBFieldGrid& f) {
+  auto& data=*storage_;auto& w=workspace();
+  const YeeComponent* components[]={&f.ex(),&f.ey(),&f.ez()};
+  for (unsigned a=0;a<3;++a) {
+    const ElectricBand band(*components[a],a,data.cells);
+    boundaryValues<BandOperation::Undo><<<blocks(band.count),threads>>>(w.e[a].data(),band,data.previewDelta[a].data(),nullptr,a);
+    checkLaunch("undo electric boundary preview");
+  }
+  refreshCowanElectricPatch(f);
 }
 void ElectricCPMLResponse::commit() { storage_->current=1-storage_->current; }
 void ElectricCPMLResponse::download(unsigned t,double* host,std::size_t count) const {
@@ -511,6 +645,10 @@ bool MagneticCPMLMemory::shiftWindow(unsigned term,std::size_t row,std::size_t l
 
 void materializeCowanMagnetic(EBFieldGrid& fields) {
   auto& storage=workspace();
+  if (storage.electricGrid==&fields) {
+    copyElectricToHost(fields,storage);
+    storage.electricGrid=nullptr;
+  }
   if (storage.magneticGrid==&fields) {
     copyMagneticToHost(fields,storage);
     storage.magneticGrid=nullptr;
@@ -519,8 +657,63 @@ void materializeCowanMagnetic(EBFieldGrid& fields) {
 
 void abandonCowanMagnetic(EBFieldGrid& fields) noexcept {
   auto& storage=workspace();
+  if (storage.electricGrid==&fields) storage.electricGrid=nullptr;
   if (storage.magneticGrid==&fields) storage.magneticGrid=nullptr;
   if (storage.preparedGrid==&fields) storage.preparedGrid=nullptr;
+}
+
+bool residentCowanElectric(const EBFieldGrid& f,double* (&candidate)[3],const double* (&old)[3]) {
+  auto& w=workspace();
+  if (w.electricGrid!=&f) return false;
+  for (unsigned d=0;d<3;++d) { candidate[d]=w.e[d].data();old[d]=w.scratch[d].data(); }
+  return true;
+}
+bool cowanElectricHostBox(const EBFieldGrid& f,MagneticHostBox& box) {
+  const auto& w=workspace();
+  if (w.electricGrid!=&f) return false;
+  box=w.electricBox;return true;
+}
+double* cowanElectricScratch(const EBFieldGrid& f,std::size_t& capacity) {
+  auto& w=workspace();
+  capacity=w.electricGrid==&f ? w.electricWork.capacity() : 0;
+  return capacity ? w.electricWork.data() : nullptr;
+}
+void refreshCowanElectricPatch(EBFieldGrid& f) {
+  auto& w=workspace();
+  if (w.electricGrid!=&f) return;
+  YeeComponent* fields[]={&f.ex(),&f.ey(),&f.ez()};
+  for (unsigned d=0;d<3;++d)
+    copyNativePatch(*fields[d],w.e[d],w.electricWork,w.hostPatch,w.electricBox);
+}
+bool shiftCowanElectric(EBFieldGrid& f,unsigned d,const double* inlet,bool normalCompletion,
+                        std::size_t cpmlX,std::size_t cpmlY) {
+  auto& w=workspace();
+  if (w.electricGrid!=&f || d>=3) return false;
+  YeeComponent* fields[]={&f.ex(),&f.ey(),&f.ez()};
+  auto& c=*fields[d];
+  const auto plane=c.nx()*c.ny();
+  if (normalCompletion) {
+    // Ex/Ey on the retained plane were overwritten by the host reference.
+    // The Gauss completion additionally needs true retained Ez on its aperture.
+    if (d==2) {
+      const MagneticHostBox aperture={{cpmlX+1,cpmlY+1,0},
+                                       {f.geometry().nx-cpmlX,f.geometry().ny-cpmlY,1}};
+      copyNativePatch(c,w.e[d],w.electricWork,w.hostPatch,aperture);
+    }
+    std::copy_n(c.data(),plane,c.data()+plane);
+  }
+  std::copy_n(inlet,plane,c.data());
+  shiftMagneticHistory<<<blocks(plane),threads>>>(w.e[d].data(),plane,plane,c.nz());
+  checkLaunch("shift resident electric field one window plane");
+  if (d!=2 || !normalCompletion)
+    check(toDevice(w.e[d].data(),inlet,plane*sizeof(double)),"install electric inlet plane");
+  return true;
+}
+void installCowanNormalInlet(EBFieldGrid& f) {
+  auto& w=workspace();
+  if (w.electricGrid!=&f) return;
+  const auto& c=f.ez();
+  check(toDevice(w.e[2].data(),c.data(),c.nx()*c.ny()*sizeof(double)),"install completed normal electric inlet");
 }
 
 bool residentCowanMagnetic(const EBFieldGrid& fields,const double* (&values)[3]) {
@@ -552,8 +745,16 @@ void advanceMagneticCowan(EBFieldGrid& fields,const EBElectricHaloView& halo) {
 
 std::uint64_t prepareCowanVacuumCurl(EBFieldGrid& fields,const EBElectricHaloView& halo,
                                      const MagneticCPMLTerm (&terms)[6],MagneticCPMLMemory* histories,
-                                     const MagneticHostBox* hostBox) {
+                                     const MagneticHostBox* hostBox,bool keepElectric) {
   auto& storage=workspace();
+  // All scratch[d] are dead after the magnetic update. Retain old E there
+  // before Ampere changes e[d]. One small separate buffer serves local reads
+  // and sparse current updates while those old fields are live.
+  storage.requestElectric=hostBox && keepElectric;
+  if (storage.requestElectric) storage.electricBox=*hostBox;
+  if (storage.electricGrid && (storage.electricGrid!=&fields || !storage.requestElectric ||
+      !histories || !histories->resident())) materializeCowanMagnetic(*storage.electricGrid);
+  if (storage.electricGrid==&fields) refreshCowanElectricPatch(fields);
   if (storage.magneticGrid && (storage.magneticGrid!=&fields || !hostBox ||
                              !histories || !histories->resident()))
     materializeCowanMagnetic(*storage.magneticGrid);
@@ -598,10 +799,19 @@ std::uint64_t prepareCowanVacuumCurl(EBFieldGrid& fields,const EBElectricHaloVie
   applyCPMLTerm<1>(terms[5],b[2],padded[0], ty,weights,storage,planes[5],history[5]);
   if (hostBox && resident) {
     storage.magneticGrid=&fields;
-    copyMagneticPatch(fields,storage,b,*hostBox);
+    YeeComponent* bf[]={&fields.bx(),&fields.by(),&fields.bz()};
+    for (unsigned d=0;d<3;++d)
+      copyNativePatch(*bf[d],storage.b[d],storage.scratch[0],storage.hostPatch,*hostBox);
   } else copyMagneticToHost(fields,storage);
 
   const double curl=g.dt/(SI::mu0*SI::epsilon0);
+  storage.requestElectric=storage.requestElectric && storage.magneticGrid==&fields &&
+    reserveOptional(storage.electricWork,std::min<std::size_t>(65536,
+        std::max({fields.ex().size(),fields.ey().size(),fields.ez().size()})));
+  if (storage.requestElectric) for (unsigned d=0;d<3;++d) {
+    copyNative<<<blocks(e[d].count()),threads>>>(e[d].values,storage.scratch[d].data(),e[d].count());
+    checkLaunch("retain old electric field for coupled gather");
+  }
   const double* zeroCurrent[3]={nullptr,nullptr,nullptr};
   electricCurl(e,b,zeroCurrent,curl/g.dx,curl/g.dy,curl/g.dz,g.dt/SI::epsilon0);
   // The old host E is still available for the conservative field snapshot.
@@ -611,11 +821,25 @@ std::uint64_t prepareCowanVacuumCurl(EBFieldGrid& fields,const EBElectricHaloVie
   return storage.revision;
 }
 
+// Resolve optional boundary storage before the source coupling takes its
+// host snapshot. If a previously resident step falls back, restore the true
+// old E here; installCowanVacuumCurl will later install the full vacuum E.
+void finishElectricPreparation(EBFieldGrid& f,std::uint64_t token) {
+  auto& w=workspace();
+  if (w.electricGrid!=&f || w.electricToken==token) return;
+  YeeComponent* c[]={&f.ex(),&f.ey(),&f.ez()};
+  for (unsigned a=0;a<3;++a) w.scratch[a].download(c[a]->data(),c[a]->size());
+  w.electricGrid=nullptr;
+}
+
 bool installCowanVacuumCurl(EBFieldGrid& fields,std::uint64_t token) {
   if (!token) return false;
   auto& storage=workspace();
   if (storage.preparedGrid!=&fields || token!=storage.revision) return false;
-  copyElectricToHost(fields,storage);
+  if (storage.electricGrid!=&fields || storage.electricToken!=token) {
+    copyElectricToHost(fields,storage);
+    storage.electricGrid=nullptr;
+  }
   storage.preparedGrid=nullptr;
   return true;
 }

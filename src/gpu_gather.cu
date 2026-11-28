@@ -17,7 +17,8 @@ struct GatherGrid {
   int nx, ny; // full native geometry for the deposition-adjoint stencil
   int first[3];
   std::size_t width, height, volume;
-  const double* fields;
+  const double* fields; // packed E sum when a native device pair is unavailable
+  struct ElectricLattice { const double *candidate,*old; std::size_t width,height; } electric[3];
   struct MagneticLattice {
     const double* values;
     std::size_t width,height;
@@ -37,7 +38,11 @@ struct ElectricSample {
   const GatherGrid& grid;
   double* field;
   APRL_SHAPE_HOST_DEVICE void operator()(unsigned axis, int i, int j, int k, double weight) const {
-    field[axis] += .5*weight*grid.fields[grid.index(axis,i,j,k)];
+    const auto& e=grid.electric[axis];
+    if (e.candidate) {
+      const auto at=(std::size_t(k)*e.height+j)*e.width+i;
+      field[axis]+=.5*weight*(e.candidate[at]+e.old[at]);
+    } else field[axis]+=.5*weight*grid.fields[grid.index(axis,i,j,k)];
   }
 };
 
@@ -513,7 +518,12 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   auto& target=reduction ? storage.other() : storage.current();
   const double* deviceB[3]={};
   const bool residentB=residentCowanMagnetic(fields,deviceB);
-  const int packedComponents=residentB ? 3 : 6;
+  double* deviceE[3]={};
+  const double* oldDeviceE[3]={};
+  const bool residentE=residentCowanElectric(fields,deviceE,oldDeviceE);
+  const int firstPacked=residentE ? 3 : 0;
+  const int endPacked=residentB ? 3 : 6;
+  const int packedComponents=endPacked-firstPacked;
   const std::size_t packedValues=packedComponents*grid.volume;
   const auto chunkCount=1+(count-1)/residualChunk;
   std::size_t extra=0;
@@ -545,12 +555,12 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   const YeeComponent* native[6]={&fields.ex(),&fields.ey(),&fields.ez(),
                                  &fields.bx(),&fields.by(),&fields.bz()};
   storage.hostFields.resize(packedValues);
-  for (int a=0;a<packedComponents;++a) {
+  for (int a=firstPacked;a<endPacked;++a) {
     const auto& f=*native[a];
     for (int k=box.first[2];k<=box.last[2];++k)
       for (int j=box.first[1];j<=box.last[1];++j) {
         const auto offset=(static_cast<std::size_t>(k)*f.ny()+j)*f.nx()+box.first[0];
-        double* row=storage.hostFields.data()+grid.index(a,box.first[0],j,k);
+        double* row=storage.hostFields.data()+grid.index(a-firstPacked,box.first[0],j,k);
         if (a<3) {
           const double* e=f.data()+offset;
           const double* old=oldElectric[a].data()+offset;
@@ -564,7 +574,8 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   grid.fields=storage.deviceFields.data();
   for (int a=0;a<3;++a) {
     auto& b=grid.magnetic[a];
-    b.values=residentB ? deviceB[a] : grid.fields+(a+3)*grid.volume;
+    if (residentE) grid.electric[a]={deviceE[a],oldDeviceE[a],native[a]->nx(),native[a]->ny()};
+    b.values=residentB ? deviceB[a] : grid.fields+(a+3-firstPacked)*grid.volume;
     b.width=residentB ? native[a+3]->nx() : grid.width;
     b.height=residentB ? native[a+3]->ny() : grid.height;
     if (!residentB) std::copy_n(box.first,3,b.first);

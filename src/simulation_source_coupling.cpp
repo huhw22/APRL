@@ -15,6 +15,15 @@ bool Simulation::conservativeLongitudinalHandoff(const ParticleBoundaryHit& hit,
 }
 void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
  auto& coupling=*sourceCoupling_;const Double cacheStart=performanceNow();coupling.begin(*fields_,localOriginBox_,particles_,config_.boundary.cpml.cells[0],config_.boundary.cpml.cells[1]);performanceSeconds_[CouplingCacheStage]+=performanceNow()-cacheStart;
+#ifdef APRL_HAS_GPU
+ coupling.enableLocalCurrent(config_.mesh.movingWindow.referenceSurfaceCurrent);
+#endif
+ const auto clearTrialCurrent=[&]() {
+#ifdef APRL_HAS_GPU
+   if (coupling.clearLocalCurrent()) return;
+#endif
+   fields_->clearCurrent();
+ };
  // Only the zero-current electric curl is evaluated. The reversible boundary
  // preview keeps its phase and CPML histories for the one later real commit.
  movingWindow_->particleHalo->clear(*fields_);
@@ -45,7 +54,7 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
  const unsigned maximumIterations=64;
  std::array<Double,maximumIterations> forceHistory{},workHistory{};
  try {
-  for(unsigned n=0;n<maximumIterations;++n){if(n)coupling.applyCurrentSource(1.);fields_->clearCurrent();restore();coupling.beginTrial();coupling.exchangeCandidate();
+  for(unsigned n=0;n<maximumIterations;++n){if(n)coupling.applyCurrentSource(1.);clearTrialCurrent();restore();coupling.beginTrial();coupling.exchangeCandidate();
 #ifdef APRL_HAS_GPU
    if (!n) {
      coupling.prepareDeviceStarts(particles_,sources_,frame_,timeBoxSI_,fields_->geometry().dt,particleSubsteps_);
@@ -67,7 +76,7 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
  if(iterations>8 && (step_<64 || (step_+1)%100==0)){std::ostringstream message;message<<"[source-coupling] step="<<step_+1<<" iterations="<<iterations<<" force="<<force<<" work="<<work<<" unchanged tolerances: force<1e-13, work<1e-8";logRoot(communicator_,message.str());}
  // Remove the trial current, retain the zero-current wave by swapping it into
  // the old-E buffer, and replay the converged substeps against the real old E.
- coupling.applyCurrentSource(1.);fields_->clearCurrent();restore();movingWindow_->particleHalo->clear(*fields_);coupling.swapElectric();movingWindow_->particleHalo->exchangeAndInstall(*fields_);
+ coupling.applyCurrentSource(1.);clearTrialCurrent();restore();movingWindow_->particleHalo->clear(*fields_);coupling.swapElectric();movingWindow_->particleHalo->exchangeAndInstall(*fields_);
  const bool endpointsOnly=!config_.energyLedger.enabled && !config_.trajectory.enabled &&
     !detectors_ && !radiationScreen_ && !particleWorkGeometry_;
  coupling.setReplay(true,endpointsOnly);pushDepositAndMigrate();coupling.completeCurrent();coupling.setReplay(false);coupling.finish(step_+1,iterations,force,work);
