@@ -2,6 +2,7 @@
 #define APRL_GPU_GATHER_H
 
 #include "conservative_particle_step.h"
+#include "gpu_deposit.h"
 #include <cstddef>
 #include <memory>
 #include <functional>
@@ -44,18 +45,22 @@ public:
   bool advance(double time,double dt,unsigned steps,double lightSpeed,std::size_t count,
                const conservative_orbit::TrialDipole& dipole,
                const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume);
+  ResidentOrbits resident() const;
   struct Storage;
 private:
   std::unique_ptr<Storage> storage_;
   friend bool gatherBinomialXZ(const EBFieldGrid&,const YeeComponent*,const GatherBox&,
-      const GatherChord*,GatherFields*,std::size_t,TrialOrbits*);
+      const GatherChord*,GatherFields*,std::size_t,TrialOrbits*,const double*);
 };
 
 // The caller supplies only unclipped chords with at most one crossed plane
 // per dimension and support contained in the native box. Others use the
 // host sampler (including its full physical boundary and MPI semantics).
+// With residentOrigin the rows are the preceding successful trial in the same
+// order. The gather then reconstructs coordinates from device endpoints.
 bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric,
                       const GatherBox& box, const GatherChord* chords,
-                      GatherFields* result, std::size_t count,TrialOrbits* cache=nullptr);
+                      GatherFields* result, std::size_t count,TrialOrbits* cache=nullptr,
+                      const double* residentOrigin=nullptr);
 }}
 #endif

@@ -1,5 +1,6 @@
 #include "gpu_runtime.h"
 #include "gpu_deposit.h"
+#include "gpu_gather.h"
 #include "binomial_xz_segment.h"
 
 #if defined(__HIPCC__)
@@ -57,6 +58,51 @@ struct Emit {
   }
 };
 
+// Interior chords cross at most one plane per axis. The host and device use
+// identical normalizations, cut order, and scale as longitudinal_shape::orbitCuts.
+APRL_SHAPE_HOST_DEVICE DepositSegment fromEndpoints(const double* begin,const double* end,double charge,
+                                                     DepositGeometry geometry,unsigned ordinal) {
+  DepositSegment segment{};
+  double cuts[5]={0.,1.};
+  unsigned ncuts=2;
+  for (int d=0;d<3;++d) {
+    const double distance=end[d]-begin[d];
+    const double x=(begin[d]-geometry.origin[d])/geometry.spacing[d];
+    const double v=distance/geometry.spacing[d];
+    segment.start[d]=x; segment.delta[d]=v;
+    segment.scale[d]=charge*distance/geometry.volumeTime;
+    const double plane=floor(fmin(x,x+v))+1.;
+    if (plane<fmax(x,x+v)) {
+      const double cut=(plane-x)/v;
+      unsigned n=ncuts++;
+      while (n && cut<cuts[n-1]) { cuts[n]=cuts[n-1]; --n; }
+      cuts[n]=cut;
+    }
+  }
+  segment.first=cuts[ordinal]; segment.last=cuts[ordinal+1];
+  if (segment.last<=segment.first) {
+    // Multiple planes intersected at the same fraction. Native deposition
+    // skips this zero-width interval, including signed-zero contributions.
+    for (int d=0;d<3;++d) segment.scale[d]=0.;
+  }
+  return segment;
+}
+
+__global__ void restoreResidentSegments(ResidentOrbits orbits,DepositGeometry geometry,
+    const unsigned* references,const DepositSegment* external,DepositSegment* segments,unsigned count) {
+  const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+  if (i>=count) return;
+  const unsigned key=references[i];
+  if (key&nativeSegmentBit) {
+    segments[i]=external[key^nativeSegmentBit];
+  } else {
+    const unsigned row=key/4;
+    const auto& seed=orbits.seeds[orbits.chords[row].slot];
+    const auto& last=orbits.states[(static_cast<std::size_t>(row)+1)*orbits.steps-1];
+    segments[i]=fromEndpoints(seed.x,last.x,seed.charge,geometry,key%4);
+  }
+}
+
 template<bool Dense>
 __global__ void emitContributions(DepositGrid grid, const DepositSegment* segments,
                                   unsigned count, unsigned* keys, double* terms) {
@@ -109,7 +155,9 @@ __global__ void foldDense(const double* terms,unsigned count,double* current) {
 }
 
 struct Storage {
-  Buffer<DepositSegment> segments;
+  Buffer<DepositSegment> segments, external;
+  Buffer<unsigned> references;
+  std::vector<unsigned> hostReferences;
   Buffer<unsigned> keys, sortedKeys;
   Buffer<double> terms, sortedTerms, devicePatch;
   Buffer<unsigned char> scratch;
@@ -203,17 +251,74 @@ void depositOnHost(const DepositGrid& grid,const DepositSegment* segments,std::s
   }
 }
 
-void run(Storage& s,const DepositSegment* segments,std::size_t count,
-         const DepositComponent (&current)[3],int nx,int ny,
-         unsigned depth,bool lower,bool upper) {
-  int minCell[3],maxCell[3];
-  std::copy_n(segments[0].cell,3,minCell);
-  std::copy_n(minCell,3,maxCell);
-  for (std::size_t i=1;i<count;++i)
-    for (int d=0;d<3;++d) {
-      minCell[d]=std::min(minCell[d],segments[i].cell[d]);
-      maxCell[d]=std::max(maxCell[d],segments[i].cell[d]);
+// Mixed batches preserve the original particle/segment order. On a tight
+// budget the caller can rebuild the same ordered records using the host copy
+// of the accepted trajectory, before changing any mesh current.
+bool uploadResident(Storage& s,const DepositSegment* segments,const ResidentDeposit& r,
+                    const unsigned* references,unsigned count,std::size_t hits) {
+  const std::size_t exceptions=count-hits;
+  if (!fits(growth(s.references,count)+growth(s.external,exceptions))) return false;
+  try { s.references.resize(count); s.external.resize(exceptions); }
+  catch (const std::length_error&) { return false; }
+  catch (const std::bad_alloc&) { return false; }
+  s.hostReferences.resize(count);
+  unsigned firstNative=0, copied=0;
+  for (unsigned i=0;i<count;++i) {
+    const unsigned key=references[i];
+    if (key&nativeSegmentBit) {
+      if (!copied) firstNative=key^nativeSegmentBit;
+      s.hostReferences[i]=nativeSegmentBit|copied++;
+    } else {
+      s.hostReferences[i]=4*r.chords[key/4].row+key%4;
     }
+  }
+  s.references.upload(s.hostReferences.data(),count);
+  if (exceptions) s.external.upload(segments+firstNative,exceptions);
+  restoreResidentSegments<<<(count+127)/128,128>>>(r.orbits,r.geometry,s.references.data(),
+      s.external.data(),s.segments.data(),count);
+  checkLaunch("rebuild ordered current segments from resident trial endpoints");
+  return true;
+}
+
+void rebuildOnHost(const DepositSegment* segments,const ResidentDeposit& r,
+                   const unsigned* refs,std::size_t count,std::vector<DepositSegment>& out) {
+  out.resize(count);
+  for (std::size_t i=0;i<count;++i) {
+    if (refs[i]&nativeSegmentBit) out[i]=segments[refs[i]^nativeSegmentBit];
+    else {
+      const unsigned key=refs[i];
+      const auto& chord=r.chords[key/4];
+      out[i]=fromEndpoints(chord.begin,chord.end,chord.charge,r.geometry,key%4);
+    }
+  }
+}
+
+std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
+         const DepositComponent (&current)[3],int nx,int ny,
+         unsigned depth,bool lower,bool upper,const ResidentDeposit* resident, const unsigned* refs) {
+  int minCell[3],maxCell[3];
+  std::size_t hits=0;
+  for (std::size_t i=0;i<count;++i) {
+    const int* lo;
+    const int* hi;
+    if (resident && !(refs[i]&nativeSegmentBit)) {
+      const auto& chord=resident->chords[refs[i]/4];
+      lo=chord.low; hi=chord.high; ++hits;
+    } else {
+      const auto n=resident ? (refs[i]^nativeSegmentBit) : i;
+      lo=hi=segments[n].cell;
+    }
+    for (int d=0;d<3;++d) {
+      minCell[d]=i ? std::min(minCell[d],lo[d]) : lo[d];
+      maxCell[d]=i ? std::max(maxCell[d],hi[d]) : hi[d];
+    }
+  }
+  const auto split=[&]() {
+    const auto half=count/2;
+    const auto first=run(s,segments,half,current,nx,ny,depth,lower,upper,resident,refs);
+    return first+run(s,resident?segments:segments+half,count-half,current,nx,ny,depth,lower,upper,resident,
+                     resident?refs+half:nullptr);
+  };
 
   DepositGrid grid={}; grid.nx=nx; grid.ny=ny;
   // Split widely separated particle clouds before allocating their bounding box.
@@ -230,15 +335,12 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
                                   maxCell[2]+(a==2?2:3))-p.z);
     const std::size_t plane=static_cast<std::size_t>(p.width)*p.height;
     if (p.planes && plane>(maximumPatch-grid.discard)/static_cast<unsigned>(p.planes)) {
-      const auto half=count/2;
-      run(s,segments,half,current,nx,ny,depth,lower,upper);
-      run(s,segments+half,count-half,current,nx,ny,depth,lower,upper);
-      return;
+      return split();
     }
     p.offset=grid.discard;
     grid.discard+=static_cast<unsigned>(plane)*p.planes;
   }
-  if (!grid.discard) return;
+  if (!grid.discard) return 0;
 
   const unsigned pairs=static_cast<unsigned>(count)*facesPerSegment;
   // A compact patch stays dense independently of the number of trajectories.
@@ -266,21 +368,30 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
     if (ready || denseTile<=128) break;
     denseTile=(denseTile+1)/2;
   }
-  if (!ready) {
-    if (count<=64) {
-      depositOnHost(grid,segments,count,current,depth);
-    } else {
-      const auto half=count/2;
-      run(s,segments,half,current,nx,ny,depth,lower,upper);
-      run(s,segments+half,count-half,current,nx,ny,depth,lower,upper);
-    }
-    return;
+  if (!ready && count>64) return split();
+  if (ready) {
+    s.hostPatch.resize(grid.discard);
+    transferRows(grid,current,depth,s.hostPatch.data(),false);
+    s.devicePatch.upload(s.hostPatch.data(),s.hostPatch.size());
   }
-
-  s.hostPatch.resize(grid.discard);
-  transferRows(grid,current,depth,s.hostPatch.data(),false);
-  s.devicePatch.upload(s.hostPatch.data(),s.hostPatch.size());
-  s.segments.upload(segments,count);
+  std::vector<DepositSegment> fallback;
+  std::size_t reused=0;
+  if (hits && ready && uploadResident(s,segments,*resident,refs,static_cast<unsigned>(count),hits)) {
+    reused=hits;
+  } else {
+    if (hits) {
+      rebuildOnHost(segments,*resident,refs,count,fallback);
+      segments=fallback.data();
+    } else if (resident) {
+      // This contiguous slice of the ordered batch contains only host records.
+      segments+=(refs[0]^nativeSegmentBit);
+    }
+    if (!ready) {
+      depositOnHost(grid,segments,count,current,depth);
+      return 0;
+    }
+    s.segments.upload(segments,count);
+  }
   constexpr unsigned threads=128;
   if (denseTile) {
     for (unsigned first=0;first<count;first+=denseTile) {
@@ -310,19 +421,24 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
   }
   s.devicePatch.download(s.hostPatch.data(),s.hostPatch.size());
   transferRows(grid,current,depth,s.hostPatch.data(),true);
+  return reused;
 }
 
 } // namespace
 
-void depositBinomialXZ(const DepositSegment* segments,std::size_t count,
+std::size_t depositBinomialXZ(const DepositSegment* segments,std::size_t count,
                        const DepositComponent (&current)[3],int nx,int ny,
-                       unsigned depth,bool lower,bool upper) {
+                       unsigned depth,bool lower,bool upper,const ResidentDeposit* resident) {
   static thread_local Storage storage;
+  std::size_t reused=0;
+  const unsigned* refs=resident?resident->references:nullptr;
   while (count) {
     const auto chunk=std::min(count,maximumDepositBatch);
-    run(storage,segments,chunk,current,nx,ny,depth,lower,upper);
-    segments+=chunk;
+    reused+=run(storage,segments,chunk,current,nx,ny,depth,lower,upper,resident,refs);
+    if (resident) refs+=chunk;
+    else segments+=chunk;
     count-=chunk;
   }
+  return reused;
 }
 } }

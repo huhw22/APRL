@@ -31,11 +31,29 @@ struct ElectricSample {
   }
 };
 
+struct ChordFrame { double origin[3], spacing[3]; };
+
+__device__ GatherChord chordFromOrbit(const ResidentOrbits& orbits,std::size_t row,
+                                      const ChordFrame& frame) {
+  GatherChord chord;
+  chord.slot=orbits.chords[row].slot;
+  const auto& first=orbits.seeds[chord.slot];
+  const auto& last=orbits.states[(row+1)*orbits.steps-1];
+  for (unsigned d=0;d<3;++d) {
+    chord.start[d]=(first.x[d]-frame.origin[d])/frame.spacing[d];
+    chord.delta[d]=(last.x[d]-first.x[d])/frame.spacing[d];
+    chord.middle[d]=((first.x[d]+last.x[d])*.5-frame.origin[d])/frame.spacing[d];
+  }
+  return chord;
+}
+
+template<bool Resident>
 __global__ void gatherParticles(GatherGrid grid, const GatherChord* chords,
-                                GatherFields* output, std::size_t count) {
+                                GatherFields* output, std::size_t count,
+                                ResidentOrbits orbits,ChordFrame frame) {
   for (std::size_t n=static_cast<std::size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
        n<count; n+=static_cast<std::size_t>(blockDim.x)*gridDim.x) {
-    const GatherChord& q=chords[n];
+    const GatherChord q=Resident ? chordFromOrbit(orbits,n,frame) : chords[n];
     double cuts[5]={0.,1.};
     int used=2;
     for (int d=0;d<3;++d) {
@@ -140,10 +158,12 @@ struct TrialOrbits::Storage {
   Buffer<TrialState> output;
   std::vector<TrialState> hostTile;
   std::size_t seedCount=0, gathered=0;
+  ResidentOrbits resident{};
 };
 
 TrialOrbits::TrialOrbits():storage_(new Storage) {}
 TrialOrbits::~TrialOrbits()=default;
+ResidentOrbits TrialOrbits::resident() const { return storage_->resident; }
 
 bool TrialOrbits::canSeed(std::size_t count) const {
   const std::size_t held=storage_->seeds.capacity();
@@ -152,6 +172,7 @@ bool TrialOrbits::canSeed(std::size_t count) const {
 
 bool TrialOrbits::begin(const std::vector<TrialSeed>& seeds) {
   auto& s=*storage_;
+  s.resident={};
   s.seedCount=s.gathered=0;
   if (seeds.empty() || !reserveOptional(s.seeds,seeds.size())) return false;
   s.seeds.upload(seeds.data(),seeds.size());
@@ -163,6 +184,7 @@ bool TrialOrbits::advance(double time,double dt,unsigned steps,double lightSpeed
                           const conservative_orbit::TrialDipole& dipole,
                           const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume) {
   auto& s=*storage_;
+  s.resident={};
   if (!steps || !count || count!=s.gathered || !s.seedCount) return false;
   // The host needs the native substep endpoints for boundary decisions and
   // its extended-precision ledger. Transfer them in bounded tiles even on a
@@ -188,14 +210,17 @@ bool TrialOrbits::advance(double time,double dt,unsigned steps,double lightSpeed
     s.output.download(s.hostTile.data(),n*steps);
     consume(first,n,s.hostTile.data());
   }
+  // A tiled output reuses the same allocation and cannot back later deposits.
+  if (tile>=count) s.resident={s.seeds.data(),s.output.data(),s.gather.chords.data(),count,steps};
   return true;
 }
 
 bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric,
                       const GatherBox& box,const GatherChord* chords,
-                      GatherFields* result,std::size_t count,TrialOrbits* cache) {
-  if (cache) cache->storage_->gathered=0;
-  if (!count) return false;
+                      GatherFields* result,std::size_t count,TrialOrbits* cache,const double* residentOrigin) {
+  const ResidentOrbits orbits=cache ? cache->storage_->resident : ResidentOrbits{};
+  if (cache) { cache->storage_->gathered=0; cache->storage_->resident={}; }
+  if (!count || (residentOrigin ? orbits.count!=count : !chords)) return false;
   GatherGrid grid={};
   grid.nx=static_cast<int>(fields.geometry().nx);
   grid.ny=static_cast<int>(fields.geometry().ny);
@@ -245,11 +270,18 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   }
   storage.deviceFields.upload(storage.hostFields.data(),storage.hostFields.size());
   grid.fields=storage.deviceFields.data();
-  storage.chords.upload(chords,count);
-  storage.results.resize(count);
   const unsigned int threads=128;
   const unsigned int blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(count-1)/threads));
-  gatherParticles<<<blocks,threads>>>(grid,storage.chords.data(),storage.results.data(),count);
+  ChordFrame frame={};
+  if (residentOrigin) {
+    std::copy_n(residentOrigin,3,frame.origin);
+    const auto& g=fields.geometry();
+    frame.spacing[0]=g.dx; frame.spacing[1]=g.dy; frame.spacing[2]=g.dz;
+    gatherParticles<true><<<blocks,threads>>>(grid,nullptr,storage.results.data(),count,orbits,frame);
+  } else {
+    storage.chords.upload(chords,count);
+    gatherParticles<false><<<blocks,threads>>>(grid,storage.chords.data(),storage.results.data(),count,orbits,frame);
+  }
   checkLaunch("binomial particle residual gather");
   storage.results.download(result,count);
   if (cache) cache->storage_->gathered=count;

@@ -96,18 +96,28 @@ class Current {
 #ifdef APRL_HAS_GPU
  bool batchOnDevice_=false;
  std::vector<gpu::DepositSegment> pending_;
+ std::vector<unsigned> references_;
+ std::vector<gpu::ResidentChord> hostChords_;
+ gpu::ResidentOrbits residentOrbits_{};
+ gpu::DepositGeometry depositGeometry_{};
+ unsigned long long residentSegments_=0;
+ std::size_t queuedSegments() const { return references_.empty()?pending_.size():references_.size(); }
  void flushDevice() {
-  if(pending_.empty())return;
+  const std::size_t count=queuedSegments();
+  if (!count) return;
   gpu::DepositComponent current[3];
   for(unsigned a=0;a<3;++a){
    auto& v=component(a);
    current[a]={v.data(),lower_[a].data(),upper_[a].data(),
       static_cast<int>(v.nx()),static_cast<int>(v.ny()),static_cast<int>(v.nz())};
   }
-  gpu::depositBinomialXZ(pending_.data(),pending_.size(),current,
+  gpu::ResidentDeposit resident={residentOrbits_,depositGeometry_,hostChords_.data(),references_.data()};
+  residentSegments_+=gpu::depositBinomialXZ(pending_.data(),count,current,
       static_cast<int>(f_.geometry().nx),static_cast<int>(f_.geometry().ny),
-      depth,rank_>0,rank_+1<size_);
+      depth,rank_>0,rank_+1<size_,references_.empty()?nullptr:&resident);
   pending_.clear();
+  references_.clear();
+  hostChords_.clear();
  }
  unsigned queueDevice(const FieldVector<Double>& origin,const FieldVector<Double>& begin,
                       const FieldVector<Double>& end,const double (&scale)[3]) {
@@ -145,9 +155,10 @@ class Current {
    if(cell[2]+2<-(rank_>0?static_cast<long long>(depth):0LL) ||
       cell[2]-1>static_cast<long long>(g.nz)+(rank_+1<size_?depth:0))continue;
    for(unsigned a=0;a<3;++a)part.cell[a]=static_cast<int>(cell[a]);
+   if (!references_.empty()) references_.push_back(gpu::nativeSegmentBit|static_cast<unsigned>(pending_.size()));
    pending_.push_back(part);
    // Bound radix-sort storage per rank when a large bunch occupies one slab.
-   if(pending_.size()==gpu::maximumDepositBatch)flushDevice();
+   if(queuedSegments()==gpu::maximumDepositBatch)flushDevice();
   }
   return segments;
  }
@@ -210,10 +221,52 @@ public:
    (void)enableDeviceBatch;
 #endif
  }
+#ifdef APRL_HAS_GPU
+ unsigned long long residentSegments() const { return residentSegments_; }
+
+ bool depositResident(const gpu::ResidentOrbits& orbits,std::size_t row,
+                      const FieldVector<Double>& origin,const FieldVector<Double>& begin,
+                      const FieldVector<Double>& end,double charge) {
+  if (!batchOnDevice_ || row>=orbits.count || row>=(1u<<29) || !std::isfinite(charge)) return false;
+  const auto& g=f_.geometry();
+  const double h[3]={g.dx,g.dy,g.dz};
+  const std::size_t cells[3]={g.nx,g.ny,g.nz};
+  int low[3],high[3];
+  unsigned intervals=1;
+  for (int d=0;d<3;++d) {
+   const double x=(begin[d]-origin[d])/h[d], v=(end[d]-begin[d])/h[d];
+   const double first=std::min(x,x+v), last=std::max(x,x+v);
+   // All touched native faces must lie in this rank. Boundary transfers,
+   // extended trajectories and invalid coordinates follow their native checks.
+   if (!std::isfinite(x) || !(std::abs(v)<=1.) || first<1. || last>=double(cells[d])-2.) return false;
+   low[d]=static_cast<int>(std::floor(first));
+   high[d]=static_cast<int>(std::floor(last));
+   if (low[d]+1<last) ++intervals;
+  }
+  if (queuedSegments()+intervals>gpu::maximumDepositBatch) flushDevice();
+  if (hostChords_.empty()) {
+   // The prefix consists entirely of ordinary host segments. Switch to
+   // ordered 32-bit references without copying or padding endpoint records.
+   references_.resize(pending_.size());
+   for (unsigned i=0;i<pending_.size();++i) references_[i]=gpu::nativeSegmentBit|i;
+   residentOrbits_=orbits;
+   for (int d=0;d<3;++d) { depositGeometry_.origin[d]=origin[d]; depositGeometry_.spacing[d]=h[d]; }
+   depositGeometry_.volumeTime=g.dx*g.dy*g.dz*g.dt;
+  }
+  gpu::ResidentChord chord;
+  for (int d=0;d<3;++d) { chord.begin[d]=begin[d]; chord.end[d]=end[d]; chord.low[d]=low[d]; chord.high[d]=high[d]; }
+  chord.charge=charge; chord.row=static_cast<unsigned>(row);
+  const unsigned key=static_cast<unsigned>(hostChords_.size())*4;
+  hostChords_.push_back(chord);
+  for (unsigned interval=0;interval<intervals;++interval) references_.push_back(key+interval);
+  if (queuedSegments()==gpu::maximumDepositBatch) flushDevice();
+  return true;
+ }
+#endif
  YeeComponent& component(unsigned a){return a==0?f_.jx():(a==1?f_.jy():f_.jz());}
  void clear(){
 #ifdef APRL_HAS_GPU
-  pending_.clear();
+  pending_.clear(); references_.clear(); hostChords_.clear();
 #endif
   for(unsigned a=0;a<3;++a){std::fill(lower_[a].begin(),lower_[a].end(),0.);std::fill(upper_[a].begin(),upper_[a].end(),0.);}}
  unsigned deposit(const FieldVector<Double>& origin,const FieldVector<Double>& begin,const FieldVector<Double>& end,double charge){const auto& g=f_.geometry();

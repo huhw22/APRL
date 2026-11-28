@@ -5131,8 +5131,11 @@ namespace aprl
               workspace.prepared[static_cast<std::size_t>(offset)];
             if (plainTrial && result.interiorChord) {
               // Keep the serial particle order used by the current depositor.
-              depositor.depositSegment(particles_[index].position, result.particle.position,
-                                       result.particle.charge);
+#ifdef APRL_HAS_GPU
+              if (!sourceCoupling_->depositDeviceTrial(index,particles_[index],result.particle))
+#endif
+                depositor.depositSegment(particles_[index].position, result.particle.position,
+                                         result.particle.charge);
               retained.push_back(result.particle);
               continue;
             }

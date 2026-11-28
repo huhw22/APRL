@@ -31,6 +31,8 @@ public:
                            const BoostFrameTransform&,Double time,Double dt,unsigned substeps);
   void prepareTrialOrbits();
   unsigned long long deviceTrialPushes() const;
+  bool depositDeviceTrial(std::size_t slotHint,const RelativisticParticleSI& before,
+                          const RelativisticParticleSI& after);
   void prepareInitialGather(const std::vector<RelativisticParticleSI>&,Double dt);
 #endif
   void applyCurrentSource(Double sign);

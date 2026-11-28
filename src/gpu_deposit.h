@@ -21,9 +21,41 @@ struct DepositComponent {
   int nx, ny, nz;
 };
 
-void depositBinomialXZ(const DepositSegment* segments, std::size_t count,
+struct TrialSeed;
+struct TrialState;
+struct GatherChord;
+struct ResidentOrbits {
+  const TrialSeed* seeds;
+  const TrialState* states;
+  const GatherChord* chords;
+  std::size_t count;
+  unsigned steps;
+};
+
+struct DepositGeometry {
+  double origin[3], spacing[3], volumeTime;
+};
+
+// The host endpoints are only used if device scratch cannot accommodate the
+// ordered batch. Ordinary device reconstruction uses the orbit row alone.
+struct ResidentChord {
+  double begin[3],end[3],charge;
+  unsigned row;
+  int low[3], high[3];
+};
+
+constexpr unsigned nativeSegmentBit=1u<<31;
+struct ResidentDeposit {
+  ResidentOrbits orbits;
+  DepositGeometry geometry;
+  const ResidentChord* chords;
+  const unsigned* references; // nativeSegmentBit | host segment index, or chord index * 4 + cut
+};
+
+std::size_t depositBinomialXZ(const DepositSegment* segments, std::size_t count,
                        const DepositComponent (&current)[3], int nx, int ny,
-                       unsigned depth, bool lower, bool upper);
+                       unsigned depth, bool lower, bool upper,
+                       const ResidentDeposit* resident=nullptr);
 
 } }
 #endif

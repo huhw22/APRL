@@ -32,18 +32,23 @@ struct ConservativeSourceCoupling::Impl {
  std::vector<gpu::GatherFields> gatherResults;
  std::vector<unsigned char> onDevice;
  bool predictorValid=false,startsReady=false;
+ bool residentTrialReady=false;
+ unsigned long long residentGatherChords=0;
  gpu::TrialOrbits trialOrbits;
  conservative_orbit::TrialDipole trialDipole;
  std::vector<gpu::TrialSeed> seeds;
  std::vector<unsigned char> trialReady;
+ std::vector<std::size_t> trialRows;
  unsigned trialSteps=0;
  double trialTime=0.,trialDt=0.;
  const SIFieldSourceSet* trialSources=nullptr;
  const BoostFrameTransform* trialFrame=nullptr;
- unsigned long long completedDevicePushes=0;
+ unsigned long long completedDevicePushes=0,previousPartitionSegments=0;
  bool matchesTrial(std::size_t i,const RelativisticParticleSI& p,
       const SIFieldSourceSet&,const BoostFrameTransform&,double time,double dt,unsigned steps) const;
  void gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt);
+ bool gatherHostChords(const std::vector<RelativisticParticleSI>* initial,double dt);
+ bool gatherResidentChords();
 #endif
  // Two layers cover exact nonzero F3 support. Retain one more native layer
  // for IEEE world/local normalization and exact-zero interpolation corners.
@@ -92,7 +97,11 @@ ConservativeSourceCoupling::ConservativeSourceCoupling(MPI_Comm c,const std::str
  }
 }
 ConservativeSourceCoupling::~ConservativeSourceCoupling()=default;
-void ConservativeSourceCoupling::reconfigurePartition(){auto& s=*impl_;s.shapedCurrent.reset();s.fields=nullptr;s.index.clear();s.slots.clear();s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();}
+void ConservativeSourceCoupling::reconfigurePartition(){auto& s=*impl_;
+#ifdef APRL_HAS_GPU
+ if(s.shapedCurrent) s.previousPartitionSegments+=s.shapedCurrent->residentSegments();
+#endif
+ s.shapedCurrent.reset();s.fields=nullptr;s.index.clear();s.slots.clear();s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();}
 void ConservativeSourceCoupling::begin(EBFieldGrid& f,const Vec& origin,const std::vector<RelativisticParticleSI>& p,unsigned cx,unsigned cy){auto& s=*impl_;s.cx=cx;s.cy=cy;s.fields=&f;s.origin=origin;s.old[0]=f.ex();s.old[1]=f.ey();s.old[2]=f.ez();s.oldHalo.exchange(f,s.comm,false,s.wide()?s.depth():1);if(s.wide()&&!s.shapedCurrent)s.shapedCurrent.reset(new longitudinal_shape::Current(f,s.comm,s.shape(),s.depth(),s.transverseXBinomial3,true));s.magneticHalo.exchange(f,s.comm,true,(s.linearNotch||s.linearBinomial3)?s.depth():1);s.index.clear();s.slots.clear();s.slots.reserve(p.size()+32);for(const auto& q:p){s.index.emplace(q.id,s.slots.size());s.slots.emplace_back();}s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();s.trialPushes=s.committedPushes=0;s.replay=false;
 #ifdef APRL_HAS_GPU
  s.predictorValid=false;
@@ -108,7 +117,11 @@ void ConservativeSourceCoupling::depositFrozenSourceSupport(const Vec& begin,con
  if(recordWork)s.constraints.push_back({begin,end,charge,false});
 }
 void ConservativeSourceCoupling::completeCurrent(){if(impl_->shapedCurrent)impl_->shapedCurrent->complete();}
-void ConservativeSourceCoupling::beginTrial(){if(impl_->shapedCurrent)impl_->shapedCurrent->clear();for(auto& q:impl_->slots)q.seen=false;}
+void ConservativeSourceCoupling::beginTrial(){if(impl_->shapedCurrent)impl_->shapedCurrent->clear();for(auto& q:impl_->slots)q.seen=false;
+#ifdef APRL_HAS_GPU
+ impl_->residentTrialReady=false;
+#endif
+}
 void ConservativeSourceCoupling::setReplay(bool enabled){impl_->replay=enabled;if(enabled&&impl_->shapedCurrent)impl_->shapedCurrent->clear();}
 void ConservativeSourceCoupling::exchangeCandidate(){
  auto& s=*impl_;
@@ -175,9 +188,11 @@ void ConservativeSourceCoupling::prepareDeviceStarts(const std::vector<Relativis
 
 void ConservativeSourceCoupling::prepareTrialOrbits() {
   auto& s=*impl_;
+  s.residentTrialReady=false;
   s.trialReady.clear();
   if (!s.startsReady || s.onDevice.empty() || s.replay) return;
   s.trialReady.assign(s.slots.size(),0);
+  s.trialRows.assign(s.slots.size(),std::numeric_limits<std::size_t>::max());
   // beginTrial has discarded the last candidate. Fill just its existing
   // replay storage, leaving full particle metadata for the actual push.
   s.trialOrbits.advance(s.trialTime,s.trialDt,s.trialSteps,SI::c,s.gatherSlots.size(),s.trialDipole,
@@ -194,8 +209,10 @@ void ConservativeSourceCoupling::prepareTrialOrbits() {
           states[n+1].properVelocity[d]=path[n].u[d];
         }
         s.trialReady[i]=1;
+        s.trialRows[i]=first+j;
       }
     });
+  s.residentTrialReady=s.trialOrbits.resident().count!=0;
 }
 
 bool ConservativeSourceCoupling::Impl::matchesTrial(std::size_t i,
@@ -209,6 +226,20 @@ bool ConservativeSourceCoupling::Impl::matchesTrial(std::size_t i,
   for (int d=0;d<3;++d)
     if (seed.x[d]!=p.position[d] || seed.u[d]!=p.properVelocity[d]) return false;
   return true;
+}
+
+bool ConservativeSourceCoupling::depositDeviceTrial(std::size_t i,const RelativisticParticleSI& before,
+                                                    const RelativisticParticleSI& after) {
+  auto& s=*impl_;
+  if (s.replay || !s.shapedCurrent || i>=s.trialRows.size() || i>=s.slots.size() ||
+      s.trialReady.empty() || before.frozen || after.frozen) return false;
+  const auto& slot=s.slots[i];
+  if (!slot.seen || slot.first.id!=before.id || slot.last.id!=after.id ||
+      slot.first.charge!=before.charge || slot.last.charge!=after.charge) return false;
+  for (int d=0;d<3;++d)
+    if (slot.first.position[d]!=before.position[d] || slot.last.position[d]!=after.position[d]) return false;
+  return s.shapedCurrent->depositResident(s.trialOrbits.resident(),s.trialRows[i],s.origin,
+                                          before.position,after.position,after.charge);
 }
 
 unsigned long long ConservativeSourceCoupling::deviceTrialPushes() const {
@@ -261,6 +292,7 @@ void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSou
   const std::size_t slotIndex=static_cast<std::size_t>(&q-s.slots.data());
   trial=s.matchesTrial(slotIndex,p,sources,frame,time,dt,steps);
   if (slotIndex<s.trialReady.size()) s.trialReady[slotIndex]=0;
+  if (!trial && slotIndex<s.trialRows.size()) s.trialRows[slotIndex]=std::numeric_limits<std::size_t>::max();
   if (trial) ++q.devicePushes;
 #endif
   q.works.clear(); q.works.reserve(steps);
@@ -317,15 +349,57 @@ void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSou
  }
 }
 #ifdef APRL_HAS_GPU
-void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt) {
-  predictorValid=false;
-  onDevice.clear();
-  if (oneWay || !transverseXBinomial3 || slots.size()<128 || !gpu::enabled()) return;
+bool ConservativeSourceCoupling::Impl::gatherResidentChords() {
+  const auto rows=trialOrbits.resident().count;
+  if (!rows || rows!=gatherSlots.size()) return false;
+  const auto& g=fields->geometry();
+  const double h[]={g.dx,g.dy,g.dz};
+  const std::size_t cells[]={g.nx,g.ny,g.nz};
+  Vec lo(std::numeric_limits<double>::max()),hi(-std::numeric_limits<double>::max());
+  std::size_t row=0;
+  for (std::size_t i=0;i<slots.size();++i) {
+    const auto& q=slots[i];
+    if (!q.seen) continue;
+    if (row>=rows || gatherSlots[row]!=i || i>=trialRows.size() || trialRows[i]!=row) return false;
+    ++row;
+    for (unsigned d=0;d<3;++d) {
+      const double a=q.first.position[d],b=q.last.position[d];
+      if (!(std::abs(b-a)<=h[d])) return false;
+      lo[d]=std::min(lo[d],std::min(a,b));
+      hi[d]=std::max(hi[d],std::max(a,b));
+    }
+  }
+  if (row!=rows) return false;
+  gpu::GatherBox box;
+  for (unsigned d=0;d<3;++d) {
+    // Bound both rounded expressions x + delta and ((a+b)/2-origin)/h.
+    // One extra cell covers the unit-length chord and either Yee stagger.
+    if (std::max(std::abs(lo[d]),std::abs(hi[d]))>std::numeric_limits<double>::max()*.5) return false;
+    const double low=std::floor((lo[d]-origin[d])/h[d]-1.)-(d==1?0:1);
+    const double high=std::floor((hi[d]-origin[d])/h[d]+1.)+(d==1?1:2);
+    if (!(low>=0. && high<double(cells[d])) || cells[d]>=std::numeric_limits<int>::max()) return false;
+    box.first[d]=static_cast<int>(low);
+    box.last[d]=static_cast<int>(high);
+  }
+  // A wide envelope can make a usual per-particle gather cheaper.
+  const std::size_t width=box.last[0]-box.first[0]+1;
+  const std::size_t height=box.last[1]-box.first[1]+1;
+  const std::size_t depth=box.last[2]-box.first[2]+1;
+  // Transfer at most one chord's worth of field data per avoided chord upload.
+  if (width>rows/height/depth) return false;
+  gatherResults.resize(rows);
+  if (!gpu::gatherBinomialXZ(*fields,old.data(),box,nullptr,gatherResults.data(),rows,
+                             &trialOrbits,&origin[0])) return false;
+  residentGatherChords+=rows;
+  return true;
+}
+
+bool ConservativeSourceCoupling::Impl::gatherHostChords(const std::vector<RelativisticParticleSI>* initial,double dt) {
   const auto& g=fields->geometry();
   const double spacing[3]={g.dx,g.dy,g.dz};
   const std::size_t cells[3]={g.nx,g.ny,g.nz};
   const int limit=std::numeric_limits<int>::max();
-  if (g.nx>=limit || g.ny>=limit || g.nz>=limit) return;
+  if (g.nx>=limit || g.ny>=limit || g.nz>=limit) return false;
   gpu::GatherBox box={{limit,limit,limit},{-1,-1,-1}};
   gatherChords.clear();
   gatherSlots.clear();
@@ -374,10 +448,19 @@ void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<Relativi
     gatherChords.push_back(chord);
     gatherSlots.push_back(indexInSlots);
   }
-  if (gatherChords.size()<128) return;
+  if (gatherChords.size()<128) return false;
   gatherResults.resize(gatherChords.size());
-  if (!gpu::gatherBinomialXZ(*fields,old.data(),box,gatherChords.data(),
-                             gatherResults.data(),gatherChords.size(),&trialOrbits)) return;
+  return gpu::gatherBinomialXZ(*fields,old.data(),box,gatherChords.data(),
+                               gatherResults.data(),gatherChords.size(),&trialOrbits);
+}
+
+void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt) {
+  predictorValid=false;
+  onDevice.clear();
+  const bool candidate=residentTrialReady && !initial;
+  residentTrialReady=false;
+  if (oneWay || !transverseXBinomial3 || slots.size()<128 || !gpu::enabled()) return;
+  if (!(candidate && gatherResidentChords()) && !gatherHostChords(initial,dt)) return;
   onDevice.assign(slots.size(),0);
   for (std::size_t n=0;n<gatherSlots.size();++n) {
     auto& slot=slots[gatherSlots[n]];
@@ -492,7 +575,10 @@ void ConservativeSourceCoupling::finish(std::size_t step,unsigned iterations,Dou
  s.completedStep=step;unsigned long long tries=0,commits=0;for(const auto& q:s.slots){tries+=q.pushes;commits+=q.replayed?1:0;}s.log<<step<<','<<iterations<<','<<force<<','<<work<<','<<tries<<','<<commits<<'\n';if(!s.log)throw std::runtime_error("Cannot write source coupling step");}
 void ConservativeSourceCoupling::close(std::size_t step){auto& s=*impl_;
 #ifdef APRL_HAS_GPU
+ if(gpu::enabled())
+   std::cout<<"GPU resident current subsegments on rank "<<s.rank<<": "<<(s.previousPartitionSegments+(s.shapedCurrent?s.shapedCurrent->residentSegments():0))<<'\n';
  if(gpu::enabled()) std::cout<<"GPU conservative trial pushes on rank "<<s.rank<<": "<<s.completedDevicePushes<<'\n';
+ if(gpu::enabled()) std::cout<<"GPU resident residual chords on rank "<<s.rank<<": "<<s.residentGatherChords<<'\n';
 #endif
  s.log.flush();if(!s.log)throw std::runtime_error("Cannot flush source coupling log");s.log.close();std::ofstream f(s.path+".complete");f<<"1 "<<step<<'\n';if(!f)throw std::runtime_error("Cannot complete source coupling log");if(s.exitAudit.is_open()){s.exitAudit.flush();if(!s.exitAudit)throw std::runtime_error("Cannot flush source exit audit");s.exitAudit.close();std::ofstream mark(s.auditPath+".complete");mark<<"1 "<<step<<'\n';if(!mark)throw std::runtime_error("Cannot complete source exit audit");}
  if(s.oneWay){s.oneWayLog.flush();if(!s.oneWayLog)throw std::runtime_error("Cannot flush one-way source log");s.oneWayLog.close();std::ofstream mark(s.oneWayPath+".complete");mark<<"1 "<<step<<'\n';if(!mark)throw std::runtime_error("Cannot complete one-way source log");if(s.virtualForceLog.is_open()){s.virtualForceLog.flush();if(!s.virtualForceLog)throw std::runtime_error("Cannot flush one-way virtual force log");s.virtualForceLog.close();std::ofstream virtualMark(s.virtualForcePath+".complete");virtualMark<<"1 "<<step<<'\n';if(!virtualMark)throw std::runtime_error("Cannot complete one-way virtual force log");}}

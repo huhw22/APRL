@@ -1,10 +1,12 @@
 #include "gpu_runtime.h"
+#include "longitudinal_shape.h"
 #include "runtime_util.h"
 #include "source_coupling.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 
@@ -16,6 +18,86 @@ struct Result {
   int wideRejections=0;
   unsigned long long deviceTrials=0;
 };
+
+// Compare the current from the actual device orbit with the native CPU integral
+// of those same endpoints. Mixed batches must preserve the order of additions.
+void checkResidentCurrent(const std::string& directory, int rank) {
+  if (setenv("APRL_USE_GPU","1",1)!=0) throw std::runtime_error("Cannot select GPU backend");
+  const double h=std::ldexp(1.,-20), dt=.375*h/SI::c;
+  EBGridGeometry geometry(18,18,18,h,h,h,dt);
+  EBFieldGrid actual(geometry), reference(geometry);
+  FieldVector<Double> origin(0.);
+  origin[2]=rank*geometry.nz*h;
+  std::vector<RelativisticParticleSI> seeds(1025);
+  for (std::size_t i=0;i<seeds.size();++i) {
+    auto& p=seeds[i];
+    p.id=10000*rank+i+1;
+    p.mass=SI::electronMass;
+    const double sign=i%2 ? -1. : 1.;
+    p.charge=(i%3 ? -1. : 1.)*SI::elementaryCharge;
+    for (unsigned d=0;d<3;++d) {
+      const double offset=(i%5 ? 0. : d/64.);
+      // Two compact clouds make the combined patch select the sparse path.
+      const double plane=(i%4<2 ? 6. : 12.);
+      p.position[d]=origin[d]+(plane-sign*(.0625+offset))*h;
+      p.properVelocity[d]=.8*sign;
+    }
+  }
+  ConservativeSourceCoupling coupling(MPI_COMM_WORLD,directory,false,false,true,true,false,true);
+  longitudinal_shape::Current cpu(reference,MPI_COMM_WORLD,longitudinal_shape::Shape::LinearBinomial3,3,true);
+  for (unsigned a=0;a<3;++a) {
+    auto& field=cpu.component(a);
+    for (std::size_t n=0;n<field.size();++n) field.data()[n]=n%3 ? 17.25 : -0.;
+  }
+  actual.jx()=reference.jx(); actual.jy()=reference.jy(); actual.jz()=reference.jz();
+  BoostFrameTransform frame;
+  frame.setFromGamma(1.,SI::c,0.);
+  SIFieldSourceSet sources;
+  coupling.begin(actual,origin,seeds);
+  coupling.beginTrial();
+  coupling.exchangeCandidate();
+  coupling.prepareDeviceStarts(seeds,sources,frame,0.,dt,1);
+  coupling.prepareInitialGather(seeds,dt);
+  coupling.prepareTrialOrbits();
+  std::size_t hits=0, tied=0, distinct=0;
+  for (std::size_t i=0;i<seeds.size();++i) {
+    const auto& before=seeds[i];
+    auto after=before;
+    coupling.push(after,sources,frame,0.,dt,1,nullptr,nullptr,nullptr);
+    // Several clipped or changed endpoints are interleaved with device orbits.
+    const bool changed=i%127==0;
+    if (changed) after.position[0]=std::nextafter(after.position[0],before.position[0]);
+    const bool queued=coupling.depositDeviceTrial(i,before,after);
+    if (queued==changed) throw std::runtime_error("Wrong resident orbit selection");
+    if (queued) ++hits;
+    else coupling.longitudinalCurrent()->deposit(origin,before.position,after.position,before.charge);
+    cpu.deposit(origin,before.position,after.position,before.charge);
+    double start[3],delta[3],cuts[64];
+    const auto count=longitudinal_shape::orbitCuts(geometry,origin,before.position,after.position,start,delta,cuts);
+    if (count==5) {
+      if (cuts[1]==cuts[2] || cuts[2]==cuts[3]) ++tied;
+      else ++distinct;
+    }
+  }
+  const auto readsBefore=gpu::resourceUsage().downloads;
+  coupling.completeCurrent();
+  const auto patchReads=gpu::resourceUsage().downloads-readsBefore;
+  cpu.complete();
+  if (!hits || !tied || !distinct || !coupling.longitudinalCurrent()->residentSegments())
+    throw std::runtime_error("Missing device current or diagonal crossing coverage");
+  const char* budget=std::getenv("APRL_GPU_MEMORY_LIMIT_MIB");
+  if (budget && std::string(budget)=="4" && patchReads<=1)
+    throw std::runtime_error("Four MiB test did not split the mixed deposit");
+  for (unsigned a=0;a<3;++a) {
+    const auto& expected=cpu.component(a);
+    const auto& observed=coupling.longitudinalCurrent()->component(a);
+    if (std::memcmp(expected.data(),observed.data(),expected.size()*sizeof(double)))
+      throw std::runtime_error("Mixed resident/host deposits changed an ordered face current");
+  }
+  if (!rank) std::cout<<"Ordered trial current, rank 0: resident orbits="<<hits
+                      <<" coincident crossings="<<tied<<" distinct crossings="<<distinct
+                      <<" current patch readbacks="<<patchReads<<'\n';
+}
 
 Result run(bool device,bool compact,bool replaceFirst,unsigned sourceType,unsigned steps,const std::string& directory,int rank) {
   if (setenv("APRL_USE_GPU",device?"1":"0",1)!=0) throw std::runtime_error("Cannot select backend");
@@ -128,6 +210,7 @@ int main(int argc,char** argv) {
     if (size!=2 || argc!=2) throw std::runtime_error("Expected two ranks and a scratch directory");
     aprl::createDirectories(argv[1],MPI_COMM_WORLD);
     aprl::gpu::configureForRank(rank);
+    checkResidentCurrent(argv[1],rank);
     long long tested=0,exact=0,rejected=0,deviceTrials=0;
     for (unsigned mode=0;mode<6;++mode) {
       const bool compact=(mode==2),replaceFirst=(mode==1);
