@@ -975,6 +975,12 @@ if(NOT APRL_GPU_BACKEND STREQUAL "NONE")
   add_executable(aprl_gpu_backend_checks gpu_backend_checks.cpp)
   target_link_libraries(aprl_gpu_backend_checks PRIVATE direct_eb_core)
   add_test(NAME gpu.backend.native COMMAND aprl_gpu_backend_checks)
+  add_test(NAME gpu.deposit.budget COMMAND aprl_gpu_backend_checks --deposit-budget)
+  set_tests_properties(gpu.deposit.budget PROPERTIES LABELS "gpu" TIMEOUT 90
+    ENVIRONMENT "APRL_GPU_MEMORY_LIMIT_MIB=4")
+  add_test(NAME gpu.screen.budget COMMAND aprl_gpu_backend_checks --screen-budget)
+  set_tests_properties(gpu.screen.budget PROPERTIES LABELS "gpu" TIMEOUT 90
+    ENVIRONMENT "APRL_GPU_MEMORY_LIMIT_MIB=4")
   set_tests_properties(gpu.backend.native PROPERTIES LABELS "gpu" TIMEOUT 90)
   if(MPIEXEC_EXECUTABLE)
     add_executable(aprl_gpu_predictor_checks gpu_predictor_checks.cpp)

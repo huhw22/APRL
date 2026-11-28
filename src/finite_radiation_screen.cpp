@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace aprl
 {
@@ -79,8 +80,64 @@ namespace aprl
     timeField_.resize(product(product(pixels,spec.nt),6));
   }
 
+#ifdef APRL_HAS_GPU
+  FiniteRadiationScreen::~FiniteRadiationScreen()=default;
+
+  void FiniteRadiationScreen::syncHost() const
+  {
+    if (device_) device_->download(timeField_);
+  }
+
+  FiniteRadiationScreen::FiniteRadiationScreen(const FiniteRadiationScreen& other)
+    :released_(other.released_),spec_(other.spec_)
+  {
+    other.syncHost();
+    timeField_=other.timeField_;
+  }
+
+  FiniteRadiationScreen& FiniteRadiationScreen::operator=(const FiniteRadiationScreen& other)
+  {
+    if (this!=&other) *this=FiniteRadiationScreen(other);
+    return *this;
+  }
+
+  FiniteRadiationScreen::FiniteRadiationScreen(FiniteRadiationScreen&& other) noexcept
+    :released_(other.released_),spec_(std::move(other.spec_)),timeField_(std::move(other.timeField_)),
+     device_(std::move(other.device_)),hostViewExposed_(other.hostViewExposed_)
+  {
+    other.released_=true;
+  }
+
+  FiniteRadiationScreen& FiniteRadiationScreen::operator=(FiniteRadiationScreen&& other)
+  {
+    if (this!=&other) {
+      if (hostViewExposed_) other.syncHost();
+      released_=other.released_;
+      spec_=std::move(other.spec_);
+      timeField_=std::move(other.timeField_);
+      device_=std::move(other.device_);
+      hostViewExposed_=hostViewExposed_ || other.hostViewExposed_;
+      other.released_=true;
+    }
+    return *this;
+  }
+#endif
+
+  const std::vector<double>& FiniteRadiationScreen::timeField() const
+  {
+#ifdef APRL_HAS_GPU
+    syncHost();
+    hostViewExposed_=true;
+#endif
+    return timeField_;
+  }
+
   std::vector<double> FiniteRadiationScreen::releaseTimeField()
   {
+#ifdef APRL_HAS_GPU
+    syncHost();
+    device_.reset();
+#endif
     released_=true;
     std::vector<double> result;
     result.swap(timeField_);
@@ -141,8 +198,17 @@ namespace aprl
     const auto pixels=spec_.nx*spec_.ny;
 #ifdef APRL_HAS_GPU
     if (gpu::enabled()) {
-      gpu::accumulateScreen(spec_,sources,clocks,timeField_);
-      return;
+      if (!device_) device_.reset(new gpu::ScreenAccumulator);
+      if (device_->accumulate(spec_,sources,clocks,timeField_)) {
+        if (hostViewExposed_) syncHost();
+        return;
+      }
+    }
+    // A switched backend or a screen too large for the smallest GPU batch
+    // continues from the last committed time bins in the original CPU code.
+    if (device_) {
+      syncHost();
+      device_.reset();
     }
 #endif
     int invalid=0;

@@ -14,9 +14,10 @@ using namespace aprl;
 struct Result {
   std::vector<long double> values;
   int wideRejections=0;
+  unsigned long long deviceTrials=0;
 };
 
-Result run(bool device,bool compact,bool replaceFirst,const std::string& directory,int rank) {
+Result run(bool device,bool compact,bool replaceFirst,unsigned sourceType,unsigned steps,const std::string& directory,int rank) {
   if (setenv("APRL_USE_GPU",device?"1":"0",1)!=0) throw std::runtime_error("Cannot select backend");
   const double h=2e-6, dt=.375*h/SI::c;
   EBGridGeometry g(18,17,16,h,h,h,dt);
@@ -47,9 +48,22 @@ Result run(bool device,bool compact,bool replaceFirst,const std::string& directo
   seed[3].position[2]=origin[2]+(rank==0?15.75:.25)*h;
   seed[5].position[0]=.125*h;
   seed[4].properVelocity[2]=5.;
+  seed[6].position[2]=origin[2]+4.75*h; seed[6].properVelocity[2]=.7;
+  seed[7].position[2]=origin[2]+6.75*h; seed[7].properVelocity[2]=.7;
   ConservativeSourceCoupling c(MPI_COMM_WORLD,directory,false,false,true,compact,false,true);
+  BoostFrameTransform frame; frame.setFromGamma(sourceType ? 2. : 1.,SI::c,0.);
+  SIFieldSourceSet sources;
+  if (sourceType) {
+    SIMagneticElement magnet;
+    magnet.type=sourceType==1 ? SIMagnetType::UniformDipole : SIMagnetType::Quadrupole;
+    magnet.quadrupoleGradient=1.e4;
+    magnet.center[2]=frame.labZFromBoxZT(origin[2]+5*h,0.);
+    magnet.length=frame.gamma()*2*h; magnet.peakMagneticField=.08; magnet.polarizationAngle=.31;
+    sources.addPrescribedLabMagnet(magnet);
+  }
   c.begin(f,origin,seed);
   c.beginTrial(); c.exchangeCandidate();
+  c.prepareDeviceStarts(seed,sources,frame,0.,dt,steps);
   const auto before=gpu::launchCount();
   c.prepareInitialGather(seed,dt);
   if ((gpu::launchCount()>before)!=device) throw std::runtime_error("Initial gather dispatch mismatch");
@@ -64,8 +78,6 @@ Result run(bool device,bool compact,bool replaceFirst,const std::string& directo
   released[2].properVelocity[0]+=.19;
   auto incoming=released[3]; incoming.id+=8000;
   released.push_back(incoming);
-  BoostFrameTransform frame; frame.setFromGamma(1.,SI::c,0.);
-  SIFieldSourceSet sources;
   Result result;
   const auto save=[&](const RelativisticParticleSI& p) {
     for (unsigned d=0;d<3;++d) {
@@ -74,12 +86,13 @@ Result run(bool device,bool compact,bool replaceFirst,const std::string& directo
   };
   for (unsigned trial=0;trial<2;++trial) {
     if (trial) {c.beginTrial(); c.exchangeCandidate();}
+    c.prepareTrialOrbits();
     for (std::size_t n=0;n<released.size();++n) {
       auto p=released[n];
       const double duration=n==4 ? 5*dt : (n<=1 || n+1==released.size() ? .5*dt : dt);
       if (compact && n==4 && trial) continue;
       try {
-        c.push(p,sources,frame,0.,duration,3,nullptr,nullptr,nullptr);
+        c.push(p,sources,frame,0.,duration,steps,nullptr,nullptr,nullptr);
         if (compact && n==4) throw std::runtime_error("Compact mode accepted the wide chord");
       } catch (const std::out_of_range&) {
         if (!compact || n!=4) throw;
@@ -90,6 +103,7 @@ Result run(bool device,bool compact,bool replaceFirst,const std::string& directo
     }
     // Compact rejection intentionally aborts this trial before residual
     // evaluation, matching production's error propagation on a failed push.
+    result.deviceTrials=c.deviceTrialPushes();
     if (compact) return result;
     const auto residual=c.localResidual();
     result.values.insert(result.values.end(),residual.begin(),residual.end());
@@ -98,9 +112,10 @@ Result run(bool device,bool compact,bool replaceFirst,const std::string& directo
   for (std::size_t n=0;n<released.size();++n) {
     auto p=released[n]; BorisWork work;
     const double duration=n==4 ? 5*dt : (n<=1 || n+1==released.size() ? .5*dt : dt);
-    c.push(p,sources,frame,0.,duration,3,nullptr,&work,nullptr);
+    c.push(p,sources,frame,0.,duration,steps,nullptr,&work,nullptr);
     save(p);
-    result.values.push_back(work.gridWork);
+    result.values.push_back(work.gridWork); result.values.push_back(work.prescribedWork);
+    result.values.push_back(work.totalDeltaK); result.values.push_back(work.roundoffResidual);
   }
   return result;
 }
@@ -113,11 +128,16 @@ int main(int argc,char** argv) {
     if (size!=2 || argc!=2) throw std::runtime_error("Expected two ranks and a scratch directory");
     aprl::createDirectories(argv[1],MPI_COMM_WORLD);
     aprl::gpu::configureForRank(rank);
-    long long tested=0,exact=0,rejected=0;
-    for (unsigned mode=0;mode<3;++mode) {
+    long long tested=0,exact=0,rejected=0,deviceTrials=0;
+    for (unsigned mode=0;mode<6;++mode) {
       const bool compact=(mode==2),replaceFirst=(mode==1);
-      auto cpu=run(false,compact,replaceFirst,argv[1],rank);
-      auto device=run(true,compact,replaceFirst,argv[1],rank);
+      const unsigned sourceType=mode<3 ? 0 : (mode==5 ? 2 : 1);
+      const unsigned steps=mode==3 ? 1 : 3;
+      auto cpu=run(false,compact,replaceFirst,sourceType,steps,argv[1],rank);
+      auto device=run(true,compact,replaceFirst,sourceType,steps,argv[1],rank);
+      if (cpu.deviceTrials!=0 || (device.deviceTrials>0)!=(mode!=5))
+        throw std::runtime_error("Unexpected conservative GPU orbit dispatch");
+      deviceTrials+=device.deviceTrials;
       if (cpu.wideRejections!=int(compact) || device.wideRejections!=int(compact) ||
           cpu.values.size()!=device.values.size()) throw std::runtime_error("CPU/GPU path counts differ");
       rejected+=device.wideRejections;
@@ -129,10 +149,10 @@ int main(int argc,char** argv) {
         ++tested;
       }
     }
-    const long long local[3]={exact,tested,rejected}; long long total[3]={};
-    MPI_Reduce(local,total,3,MPI_LONG_LONG_INT,MPI_SUM,0,MPI_COMM_WORLD);
+    const long long local[4]={exact,tested,rejected,deviceTrials}; long long total[4]={};
+    MPI_Reduce(local,total,4,MPI_LONG_LONG_INT,MPI_SUM,0,MPI_COMM_WORLD);
     if (!rank) std::cout<<"Two-rank predictor/replay exact values="<<total[0]<<"/"<<total[1]
-                        <<" compact wide chord rejections="<<total[2]<<'\n';
+                        <<" compact wide chord rejections="<<total[2]<<" GPU trial pushes="<<total[3]<<'\n';
   } catch (const std::exception& error) {
     std::cerr<<"Rank "<<rank<<": "<<error.what()<<'\n';
     MPI_Abort(MPI_COMM_WORLD,1);

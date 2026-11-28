@@ -13,13 +13,18 @@ bool Simulation::conservativeLongitudinalHandoff(const ParticleBoundaryHit& hit,
  for(unsigned a=0;a<2;++a)if(end[a]<particleCPML_->physicalLower(a)||end[a]>particleCPML_->physicalUpper(a))return false;
  return true;
 }
-void Simulation::solveConservativeSourceStep() {
+void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
  auto& coupling=*sourceCoupling_;const Double cacheStart=performanceNow();coupling.begin(*fields_,localOriginBox_,particles_,config_.boundary.cpml.cells[0],config_.boundary.cpml.cells[1]);performanceSeconds_[CouplingCacheStage]+=performanceNow()-cacheStart;
  // Only the zero-current electric curl is evaluated. The reversible boundary
  // preview keeps its phase and CPML histories for the one later real commit.
  movingWindow_->particleHalo->clear(*fields_);
  const Double previewStart=performanceNow();movingWindow_->fields->previewElectricBoundary(true);
- halo_->advanceElectric(*fields_,EBCurrentFilter::None);
+#ifdef APRL_HAS_GPU
+ if (!movingWindow_->fields->installGpuVacuumCurl(*fields_,preparedVacuumCurl))
+#else
+ (void)preparedVacuumCurl;
+#endif
+   halo_->advanceElectric(*fields_,EBCurrentFilter::None);
  movingWindow_->fields->previewElectricBoundary(false);
  performanceSeconds_[FieldStage]+=performanceNow()-previewStart;
  movingWindow_->particleHalo->exchangeAndInstall(*fields_);
@@ -42,7 +47,11 @@ void Simulation::solveConservativeSourceStep() {
  try {
   for(unsigned n=0;n<maximumIterations;++n){if(n)coupling.applyCurrentSource(1.);fields_->clearCurrent();restore();coupling.beginTrial();coupling.exchangeCandidate();
 #ifdef APRL_HAS_GPU
-   if(!n)coupling.prepareInitialGather(particles_,fields_->geometry().dt);
+   if (!n) {
+     coupling.prepareDeviceStarts(particles_,sources_,frame_,timeBoxSI_,fields_->geometry().dt,particleSubsteps_);
+     coupling.prepareInitialGather(particles_,fields_->geometry().dt);
+   }
+   coupling.prepareTrialOrbits();
 #endif
    pushDepositAndMigrate();coupling.completeCurrent();
    if(config_.mesh.movingWindow.referenceSurfaceCurrent){applyMovingTransverseReferenceCurrent();finishMovingTransverseReferenceCurrent();}

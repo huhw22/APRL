@@ -27,6 +27,10 @@ public:
 #ifdef APRL_HAS_GPU
   // Prefetch full-step fields for local active particles after exchanging
   // the first candidate. A matching push consumes the prediction.
+  void prepareDeviceStarts(const std::vector<RelativisticParticleSI>&,const SIFieldSourceSet&,
+                           const BoostFrameTransform&,Double time,Double dt,unsigned substeps);
+  void prepareTrialOrbits();
+  unsigned long long deviceTrialPushes() const;
   void prepareInitialGather(const std::vector<RelativisticParticleSI>&,Double dt);
 #endif
   void applyCurrentSource(Double sign);

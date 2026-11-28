@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 
 namespace aprl { namespace gpu {
@@ -13,6 +14,9 @@ std::mutex allocationMutex;
 std::size_t allocated=0,peakAllocated=0;
 std::atomic<std::uint64_t> uploads(0),downloads(0),uploadBytes(0),downloadBytes(0);
 constexpr std::size_t mib=1024*1024;
+struct DeviceOutOfMemory final : std::bad_alloc {
+  const char* what() const noexcept override { return "Insufficient device memory for GPU array"; }
+};
 
 std::size_t readLimit() {
   const char* value=std::getenv("APRL_GPU_MEMORY_LIMIT_MIB");
@@ -61,9 +65,19 @@ void* allocateBuffer(std::size_t bytes) {
   requireRoom(allocated,bytes);
   void* ptr=nullptr;
 #if defined(__HIPCC__)
-  check(hipMalloc(&ptr,bytes),"allocate HIP array");
+  const auto result=hipMalloc(&ptr,bytes);
+  if (result==hipErrorOutOfMemory) {
+    hipGetLastError();
+    throw DeviceOutOfMemory{};
+  }
+  check(result,"allocate HIP array");
 #else
-  check(cudaMalloc(&ptr,bytes),"allocate CUDA array");
+  const auto result=cudaMalloc(&ptr,bytes);
+  if (result==cudaErrorMemoryAllocation) {
+    cudaGetLastError();
+    throw DeviceOutOfMemory{};
+  }
+  check(result,"allocate CUDA array");
 #endif
   allocated+=bytes;
   peakAllocated=std::max(peakAllocated,allocated);

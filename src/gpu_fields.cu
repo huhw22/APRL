@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <new>
 #include <stdexcept>
 
 namespace aprl
@@ -37,12 +38,17 @@ namespace
     Buffer<double> e[3], b[3];
     Buffer<double> scratch[3]; // padded E during Faraday, J during Ampere
     Buffer<double> lower[3], upper[3];
+    Buffer<CPMLPlane> planes;
+    Buffer<double> history;
+    const EBFieldGrid* preparedGrid = nullptr;
+    std::uint64_t revision = 0;
   };
 
   FieldWorkspace& workspace()
   {
     // Many replay grids may pass through the same rank. Their host storage
-    // remains authoritative and they reuse one set of device allocations.
+    // remains accessible and they reuse one set of device allocations.
+    // Ordinary field calls invalidate the preceding paired-step token.
     static thread_local FieldWorkspace storage;
     return storage;
   }
@@ -174,6 +180,24 @@ namespace
   }
 
   template<int axis>
+  __global__ void correctMagneticCPML(Lattice b,Lattice paddedE,const CPMLPlane* planes,
+                                      double* history,std::size_t count,double scale,
+                                      CowanWeights weights) {
+    const std::size_t crossSection=axis==0 ? b.ny*b.nz : (axis==1 ? b.nx*b.nz : b.nx*b.ny);
+    for (std::size_t n=firstCell();n<count;n+=cellStride()) {
+      const CPMLPlane c=planes[n/crossSection];
+      const std::size_t cross=n%crossSection;
+      const std::ptrdiff_t i=axis==0 ? c.index : cross%b.nx;
+      const std::ptrdiff_t j=axis==1 ? c.index : (axis==0 ? cross%b.ny : cross/b.nx);
+      const std::ptrdiff_t k=axis==2 ? c.index : cross/(axis==0 ? b.ny : b.nx);
+      const double difference=forwardDifference<axis>(paddedE,i,j,k,weights);
+      const double next=c.decay*history[n]+c.drive*difference;
+      history[n]=next;
+      b.values[b.index(i,j,k)]+=scale*(c.inverseKappaMinusOne*difference+next);
+    }
+  }
+
+  template<int axis>
   __global__ void ampere(Lattice output, Lattice positive, Lattice negative,
                          const double* current, double curlA, double curlB, double currentScale)
   {
@@ -190,59 +214,224 @@ namespace
         const double* q = negative.values + negative.index(i, j, k);
         output.values[n] += curlA * (p[0] - p[-positive.stride(a)])
                           - curlB * (q[0] - q[-negative.stride(b)])
-                          - currentScale * current[n];
+                          - currentScale * (current ? current[n] : 0.);
       }
+  }
+  CowanWeights cowanCurl(EBFieldGrid& fields, const EBElectricHaloView& halo,FieldWorkspace& storage,
+                         Lattice (&electric)[3],Lattice (&padded)[3],Lattice (&magnetic)[3]) {
+    storage.preparedGrid=nullptr;
+    const YeeComponent* ef[]={&fields.ex(),&fields.ey(),&fields.ez()};
+    const YeeComponent* bf[]={&fields.bx(),&fields.by(),&fields.bz()};
+    const double* lo[]={halo.lowerEx,halo.lowerEy,halo.lowerEz};
+    const double* hi[]={halo.upperEx,halo.upperEy,halo.upperEz};
+    const auto& c=fields.cowanCoefficients();
+    CowanWeights w={{c.alpha[0],c.alpha[1],c.alpha[2]}, {c.beta[0],c.beta[1],c.beta[2]},
+                    {c.deltaYZ,c.deltaZX,c.deltaXY}};
+    for (int d=0;d<3;++d) {
+      electric[d]=copyToDevice(*ef[d],storage.e[d]);
+      padded[d]=padComponent(electric[d],d,lo[d],hi[d],storage);
+      magnetic[d]=copyToDevice(*bf[d],storage.b[d]);
+    }
+    const auto& g=fields.geometry();
+    const double tx=g.dt/g.dx,ty=g.dt/g.dy,tz=g.dt/g.dz;
+    faraday<0><<<blocks(magnetic[0].count()),threads>>>(magnetic[0],padded[2],padded[1],ty,tz,w);
+    checkLaunch("Cowan Bx");
+    faraday<1><<<blocks(magnetic[1].count()),threads>>>(magnetic[1],padded[0],padded[2],tz,tx,w);
+    checkLaunch("Cowan By");
+    faraday<2><<<blocks(magnetic[2].count()),threads>>>(magnetic[2],padded[1],padded[0],tx,ty,w);
+    checkLaunch("Cowan Bz");
+    return w;
+  }
+
+  void copyMagneticToHost(EBFieldGrid& fields,FieldWorkspace& storage) {
+    YeeComponent* bf[]={&fields.bx(),&fields.by(),&fields.bz()};
+    for (int d=0;d<3;++d) storage.b[d].download(bf[d]->data(),bf[d]->size());
+  }
+
+  void copyElectricToHost(EBFieldGrid& fields,FieldWorkspace& storage) {
+    YeeComponent* ef[]={&fields.ex(),&fields.ey(),&fields.ez()};
+    for (int d=0;d<3;++d) storage.e[d].download(ef[d]->data(),ef[d]->size());
+  }
+
+  void electricCurl(const Lattice (&e)[3],const Lattice (&b)[3],const double* const (&j)[3],
+                    double curlX,double curlY,double curlZ,double currentScale) {
+    ampere<0><<<blocks(e[0].count()), threads>>>(e[0],b[2],b[1],j[0],curlY,curlZ,currentScale);
+    checkLaunch("Ampere Ex");
+    ampere<1><<<blocks(e[1].count()), threads>>>(e[1],b[0],b[2],j[1],curlZ,curlX,currentScale);
+    checkLaunch("Ampere Ey");
+    ampere<2><<<blocks(e[2].count()), threads>>>(e[2],b[1],b[0],j[2],curlX,curlY,currentScale);
+    checkLaunch("Ampere Ez");
+  }
+
+  template<int axis>
+  void applyCPMLTerm(const MagneticCPMLTerm& term,Lattice b,Lattice paddedE,
+                     double scale,CowanWeights weights,FieldWorkspace& storage,
+                     const CPMLPlane* residentPlanes,double* residentHistory) {
+    if (!term.historySize) return;
+    if (!residentHistory) {
+      storage.planes.upload(term.planes,term.planeCount);
+      storage.history.upload(term.history,term.historySize);
+      residentHistory=storage.history.data();
+      residentPlanes=storage.planes.data();
+    }
+    correctMagneticCPML<axis><<<blocks(term.historySize),threads>>>(b,paddedE,residentPlanes,
+      residentHistory,term.historySize,scale,weights);
+    checkLaunch("Cowan magnetic CPML");
+    if (residentHistory==storage.history.data()) storage.history.download(term.history,term.historySize);
+  }
+  __global__ void shiftMagneticHistory(double* values,std::size_t columns,std::size_t row,
+                                       std::size_t layers) {
+    // Each column has one owner. Descending z uses the old sample exactly
+    // once and leaves the new single-rank inlet history zero.
+    for (std::size_t column=firstCell();column<columns;column+=cellStride()) {
+      double* base=values+(column/row)*row*layers+column%row;
+      for (std::size_t k=layers-1;k>0;--k) base[k*row]=base[(k-1)*row];
+      base[0]=0.;
+    }
   }
 }
 
-void advanceMagneticCowan(EBFieldGrid& fields, const EBElectricHaloView& halo)
-{
-  FieldWorkspace& storage = workspace();
-  const YeeComponent* ef[] = {&fields.ex(), &fields.ey(), &fields.ez()};
-  YeeComponent* bf[] = {&fields.bx(), &fields.by(), &fields.bz()};
-  const double* lo[] = {halo.lowerEx, halo.lowerEy, halo.lowerEz};
-  const double* hi[] = {halo.upperEx, halo.upperEy, halo.upperEz};
-  const EBCowanCoefficients& c = fields.cowanCoefficients();
-  CowanWeights w = {{c.alpha[0],c.alpha[1],c.alpha[2]}, {c.beta[0],c.beta[1],c.beta[2]},
-                    {c.deltaYZ,c.deltaZX,c.deltaXY}};
-  Lattice e[3], b[3];
-  for (int d = 0; d < 3; ++d)
-    {
-      Lattice native = copyToDevice(*ef[d], storage.e[d]);
-      e[d] = padComponent(native, d, lo[d], hi[d], storage);
-      b[d] = copyToDevice(*bf[d], storage.b[d]);
+struct MagneticCPMLMemory::Storage {
+  Buffer<CPMLPlane> planes[6];
+  Buffer<double> history[6];
+  bool loaded=false;
+
+  bool prepare(const MagneticCPMLTerm (&terms)[6]) {
+    if (loaded) return true;
+    auto remaining=availableDeviceBytes();
+    for (const auto& term:terms) {
+      if (term.historySize>remaining/sizeof(double)) return false;
+      remaining-=term.historySize*sizeof(double);
+      if (term.planeCount>remaining/sizeof(CPMLPlane)) return false;
+      remaining-=term.planeCount*sizeof(CPMLPlane);
     }
-  const EBGridGeometry& g = fields.geometry();
-  const double tx = g.dt / g.dx, ty = g.dt / g.dy, tz = g.dt / g.dz;
-  faraday<0><<<blocks(b[0].count()), threads>>>(b[0], e[2], e[1], ty, tz, w);
-  checkLaunch("Cowan Bx");
-  faraday<1><<<blocks(b[1].count()), threads>>>(b[1], e[0], e[2], tz, tx, w);
-  checkLaunch("Cowan By");
-  faraday<2><<<blocks(b[2].count()), threads>>>(b[2], e[1], e[0], tx, ty, w);
-  checkLaunch("Cowan Bz");
-  for (int d = 0; d < 3; ++d) storage.b[d].download(bf[d]->data(), bf[d]->size());
+    // Device availability can change after the budget query. None of the
+    // histories have advanced yet, so a partial allocation may be discarded.
+    try {
+      for (unsigned i=0;i<6;++i) {
+        planes[i].resize(terms[i].planeCount);
+        history[i].resize(terms[i].historySize);
+      }
+    } catch (const std::bad_alloc&) {
+      for (unsigned i=0;i<6;++i) {
+        planes[i].clear();
+        history[i].clear();
+      }
+      return false;
+    }
+    for (unsigned i=0;i<6;++i) {
+      planes[i].upload(terms[i].planes,terms[i].planeCount);
+      history[i].upload(terms[i].history,terms[i].historySize);
+    }
+    loaded=true;
+    return true;
+  }
+};
+
+MagneticCPMLMemory::MagneticCPMLMemory() : storage_(new Storage) {}
+MagneticCPMLMemory::~MagneticCPMLMemory()=default;
+bool MagneticCPMLMemory::resident() const { return storage_->loaded; }
+void MagneticCPMLMemory::download(unsigned term,double* host,std::size_t count) const {
+  if (storage_->loaded) storage_->history[term].download(host,count);
+}
+bool MagneticCPMLMemory::shiftWindow(unsigned term,std::size_t row,std::size_t layers) {
+  if (!storage_->loaded) return false;
+  const std::size_t count=storage_->history[term].capacity();
+  if (count) {
+    if (!row || !layers || count%layers || (count/layers)%row)
+      throw std::logic_error("Invalid resident CPML history layer layout");
+    const auto columns=count/layers;
+    shiftMagneticHistory<<<blocks(columns),threads>>>(storage_->history[term].data(),columns,row,layers);
+    checkLaunch("move magnetic CPML history by one z plane");
+  }
+  return true;
 }
 
-void advanceAmpere(EBFieldGrid& fields, double curlX, double curlY, double curlZ, double currentScale)
-{
-  FieldWorkspace& storage = workspace();
-  YeeComponent* ef[] = {&fields.ex(), &fields.ey(), &fields.ez()};
-  const YeeComponent* bf[] = {&fields.bx(), &fields.by(), &fields.bz()};
-  const YeeComponent* jf[] = {&fields.jx(), &fields.jy(), &fields.jz()};
-  Lattice e[3], b[3], j[3];
-  for (int d = 0; d < 3; ++d)
-    {
-      e[d] = copyToDevice(*ef[d], storage.e[d]);
-      b[d] = copyToDevice(*bf[d], storage.b[d]);
-      j[d] = copyToDevice(*jf[d], storage.scratch[d]);
+void advanceMagneticCowan(EBFieldGrid& fields,const EBElectricHaloView& halo) {
+  auto& storage=workspace();
+  Lattice e[3],padded[3],b[3];
+  cowanCurl(fields,halo,storage,e,padded,b);
+  copyMagneticToHost(fields,storage);
+}
+
+std::uint64_t prepareCowanVacuumCurl(EBFieldGrid& fields,const EBElectricHaloView& halo,
+                                     const MagneticCPMLTerm (&terms)[6],MagneticCPMLMemory* histories) {
+  auto& storage=workspace();
+  Lattice e[3],padded[3],b[3];
+  const auto weights=cowanCurl(fields,halo,storage,e,padded,b);
+  // If the cap cannot fit this optional CPML workspace, the ordinary
+  // magnetic path starts again from untouched host fields and histories.
+  auto* resident=(histories && histories->storage_->prepare(terms)) ? histories->storage_.get() : nullptr;
+  std::size_t maxPlanes=0,maxHistory=0;
+  for (const auto& t:terms) {
+    maxPlanes=std::max(maxPlanes,t.planeCount);
+    maxHistory=std::max(maxHistory,t.historySize);
+  }
+  const auto planeBytes=(maxPlanes-std::min(maxPlanes,storage.planes.capacity()))*sizeof(CPMLPlane);
+  const auto historyBytes=(maxHistory-std::min(maxHistory,storage.history.capacity()))*sizeof(double);
+  if (!resident && (planeBytes || historyBytes)) {
+    const auto freeBytes=availableDeviceBytes();
+    if (planeBytes>freeBytes || historyBytes>freeBytes-planeBytes) return 0;
+    try {
+      storage.planes.resize(maxPlanes);
+      storage.history.resize(maxHistory);
+    } catch (const std::bad_alloc&) {
+      storage.planes.clear();
+      storage.history.clear();
+      return 0;
     }
-  ampere<0><<<blocks(e[0].count()), threads>>>(e[0], b[2], b[1], j[0].values, curlY, curlZ, currentScale);
-  checkLaunch("Ampere Ex");
-  ampere<1><<<blocks(e[1].count()), threads>>>(e[1], b[0], b[2], j[1].values, curlZ, curlX, currentScale);
-  checkLaunch("Ampere Ey");
-  ampere<2><<<blocks(e[2].count()), threads>>>(e[2], b[1], b[0], j[2].values, curlX, curlY, currentScale);
-  checkLaunch("Ampere Ez");
-  for (int d = 0; d < 3; ++d) storage.e[d].download(ef[d]->data(), ef[d]->size());
+  }
+  const auto& g=fields.geometry();
+  const double tx=g.dt/g.dx,ty=g.dt/g.dy,tz=g.dt/g.dz;
+  const CPMLPlane* planes[6]={};
+  double* history[6]={};
+  if (resident) for (unsigned i=0;i<6;++i) {
+    planes[i]=resident->planes[i].data();
+    history[i]=resident->history[i].data();
+  }
+  // Native CPML term order fixes the rounding of the two corrections in corners.
+  applyCPMLTerm<1>(terms[0],b[0],padded[2],-ty,weights,storage,planes[0],history[0]);
+  applyCPMLTerm<2>(terms[1],b[0],padded[1], tz,weights,storage,planes[1],history[1]);
+  applyCPMLTerm<2>(terms[2],b[1],padded[0],-tz,weights,storage,planes[2],history[2]);
+  applyCPMLTerm<0>(terms[3],b[1],padded[2], tx,weights,storage,planes[3],history[3]);
+  applyCPMLTerm<0>(terms[4],b[2],padded[1],-tx,weights,storage,planes[4],history[4]);
+  applyCPMLTerm<1>(terms[5],b[2],padded[0], ty,weights,storage,planes[5],history[5]);
+  copyMagneticToHost(fields,storage);
+
+  const double curl=g.dt/(SI::mu0*SI::epsilon0);
+  const double* zeroCurrent[3]={nullptr,nullptr,nullptr};
+  electricCurl(e,b,zeroCurrent,curl/g.dx,curl/g.dy,curl/g.dz,g.dt/SI::epsilon0);
+  // The old host E is still available for the conservative field snapshot.
+  // A later unrelated field update in the same thread invalidates this token.
+  storage.preparedGrid=&fields;
+  if (++storage.revision==0) ++storage.revision;
+  return storage.revision;
+}
+
+bool installCowanVacuumCurl(EBFieldGrid& fields,std::uint64_t token) {
+  if (!token) return false;
+  auto& storage=workspace();
+  if (storage.preparedGrid!=&fields || token!=storage.revision) return false;
+  copyElectricToHost(fields,storage);
+  storage.preparedGrid=nullptr;
+  return true;
+}
+
+void advanceAmpere(EBFieldGrid& fields,double curlX,double curlY,double curlZ,double currentScale) {
+  auto& storage=workspace();
+  storage.preparedGrid=nullptr;
+  const YeeComponent* ef[]={&fields.ex(),&fields.ey(),&fields.ez()};
+  const YeeComponent* bf[]={&fields.bx(),&fields.by(),&fields.bz()};
+  const YeeComponent* jf[]={&fields.jx(),&fields.jy(),&fields.jz()};
+  Lattice e[3],b[3];
+  const double* j[3];
+  for (int d=0;d<3;++d) {
+    e[d]=copyToDevice(*ef[d],storage.e[d]);
+    b[d]=copyToDevice(*bf[d],storage.b[d]);
+    j[d]=copyToDevice(*jf[d],storage.scratch[d]).values;
+  }
+  electricCurl(e,b,j,curlX,curlY,curlZ,currentScale);
+  copyElectricToHost(fields,storage);
 }
 }
 }

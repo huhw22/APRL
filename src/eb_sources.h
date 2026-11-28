@@ -165,6 +165,7 @@ namespace aprl
     std::size_t maxwellIncidentWaveCount() const;
     std::size_t prescribedLabWaveCount() const;
     std::size_t prescribedLabMagnetCount() const;
+    const SIMagneticElement* solePrescribedDipole() const;
 
     void sampleMaxwellIncidentLab(
         const FieldVector<Double>& positionLab,

@@ -53,6 +53,13 @@ public:
   Buffer(const Buffer&) = delete;
   Buffer& operator=(const Buffer&) = delete;
   ~Buffer() { if (ptr_) releaseBuffer(ptr_,capacity_*sizeof(T)); }
+  void clear() {
+    if (ptr_) {
+      check(releaseBuffer(ptr_,capacity_*sizeof(T)), "release GPU buffer");
+      ptr_=nullptr;
+      capacity_=0;
+    }
+  }
   std::size_t capacity() const { return capacity_; }
   void resize(std::size_t count) {
     if (count <= capacity_) return;
@@ -60,11 +67,7 @@ public:
       throw std::length_error("GPU buffer exceeds addressable memory");
     // Callers repopulate a growing scratch buffer before reading it.
     checkReplacementBudget(capacity_*sizeof(T),count*sizeof(T));
-    if (ptr_) {
-      check(releaseBuffer(ptr_,capacity_*sizeof(T)), "release GPU buffer");
-      ptr_ = nullptr;
-      capacity_ = 0;
-    }
+    clear();
     ptr_ = static_cast<T*>(allocateBuffer(count*sizeof(T)));
     capacity_ = count;
   }

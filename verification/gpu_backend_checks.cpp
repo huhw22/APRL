@@ -3,6 +3,7 @@
 #include "finite_radiation_screen.h"
 #include "gpu_runtime.h"
 #include "gpu_gather.h"
+#include "gpu_fields.h"
 #include "gpu_deposit.h"
 #include "longitudinal_shape.h"
 #include "source_coupling_math.h"
@@ -17,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -165,6 +167,101 @@ void checkFields(unsigned haloMask)
   std::cout << " CPML_history=" << historyError << '\n';
 }
 
+// Access the coupled operator independently of the moving-window controller.
+class TestPairedPML : public EBConvolutionalPML {
+public:
+  using EBConvolutionalPML::EBConvolutionalPML;
+  using EBConvolutionalPML::prepareGpuVacuumCurl;
+  using EBConvolutionalPML::shiftGpuMagneticHistory;
+};
+
+void checkPairedCowan() {
+  const EBGridGeometry g(19,11,9,3.e-6,2.5e-6,2.e-6,2.e-6/SI::c,EBMaxwellSolver::CowanZ);
+  EBFieldGrid cpu(g),device(g);
+  EBCPMLParameters p;
+  p.cells[0]=3; p.cells[1]=2; p.cells[2]=2;
+  for (auto* grid : {&cpu,&device}) {
+    prepareFields(*grid,0);
+    std::unique_ptr<TestPairedPML> pml(new TestPairedPML(g,g.nz,0,p,true,true));
+    for (std::size_t h=0;h<pml->checkpointHistoryCount();++h) {
+      std::vector<double> history(pml->checkpointHistorySize(h));
+      for (std::size_t n=0;n<history.size();++n)
+        history[n]=std::sin(.09*n+.61*h)*(h<6 ? .11 : .11/SI::c);
+      pml->restoreCheckpointHistory(h,history);
+    }
+    grid->setBoundary(std::move(pml));
+  }
+  auto& gpuPML=static_cast<TestPairedPML&>(device.boundary());
+  auto& cpuPML=static_cast<TestPairedPML&>(cpu.boundary());
+  const std::vector<double>* heldHistory=nullptr;
+  auto left=fields(cpu),right=fields(device);
+  std::size_t values=0,exact=0;
+  const auto check=[&](const double* a,const double* b,std::size_t n) {
+    relativePeakError(a,b,n,"paired Cowan fields/CPML");
+    values+=n;
+    for (std::size_t i=0;i<n;++i) if (a[i]==b[i]) ++exact;
+  };
+  for (unsigned step=0;step<5;++step) {
+    // Include a nonzero triangular corner, both outer E halo planes, and
+    // native histories restored on the host before a subsequent step.
+    std::array<std::vector<double>,6> planes;
+    const auto halo=makeHalos(cpu,step%4,step,planes);
+    selectGpu(false);
+    cpu.advanceMagnetic(halo);
+    selectGpu(true);
+    const auto token=gpuPML.prepareGpuVacuumCurl(device,halo);
+    require(token!=0,"Paired GPU field step was skipped");
+    for (unsigned d=0;d<6;++d) check(left[d]->data(),right[d]->data(),left[d]->size());
+    selectGpu(false);
+    cpu.advanceElectric();
+    selectGpu(true);
+    if (step==2) {
+      EBFieldGrid unrelated(g);
+      unrelated.advanceMagnetic();
+      require(!gpu::installCowanVacuumCurl(device,token),"Overwritten field workspace was accepted");
+      device.advanceElectric();
+    } else {
+      require(gpu::installCowanVacuumCurl(device,token),"Missing paired electric curl");
+      require(!gpu::installCowanVacuumCurl(device,token),"Reused paired electric curl");
+      device.boundary().afterElectricUpdate(device);
+    }
+    for (unsigned d=0;d<6;++d) check(left[d]->data(),right[d]->data(),left[d]->size());
+    for (std::size_t h=0;h<cpuPML.checkpointHistoryCount();++h) {
+      const auto a=cpuPML.copyCheckpointHistory(h);
+      const auto b=gpuPML.copyCheckpointHistory(h);
+      check(a.data(),b.data(),a.size());
+      if (h==0 && heldHistory) check(a.data(),heldHistory->data(),a.size());
+    }
+    if (step==0 || step==2) {
+      for (unsigned h : {0u,3u,4u,5u}) {
+        const auto& component=*left[3+h/2];
+        const auto layers=component.nz(),row=(h==3 || h==4) ? component.ny() : component.nx();
+        auto& values=cpuPML.checkpointHistory(h);
+        for (std::size_t first=0;first<values.size();first+=layers*row) {
+          std::copy_backward(values.begin()+first,values.begin()+first+(layers-1)*row,
+                             values.begin()+first+layers*row);
+          std::fill_n(values.begin()+first,row,0.);
+        }
+        require(gpuPML.shiftGpuMagneticHistory(h,row,layers),"Missing resident transverse CPML history");
+        const auto shifted=gpuPML.copyCheckpointHistory(h);
+        check(values.data(),shifted.data(),shifted.size());
+      }
+    }
+    if (step==1) {
+      auto changed=cpuPML.copyCheckpointHistory(0);
+      for (auto& value:changed) value*=.875;
+      cpuPML.restoreCheckpointHistory(0,changed);
+      gpuPML.restoreCheckpointHistory(0,changed);
+    }
+    if (step==3) {
+      const auto& readOnlyPML=gpuPML;
+      heldHistory=&readOnlyPML.checkpointHistory(0);
+      require(!gpuPML.shiftGpuMagneticHistory(0,1,1),"Escaped host CPML reference lost coherence");
+    }
+  }
+  std::cout<<"Paired Cowan both curls and restored CPML histories exact values="<<exact<<"/"<<values<<'\n';
+}
+
 void checkGather()
 {
   using namespace source_coupling_math;
@@ -264,13 +361,17 @@ void checkPotentials()
   std::cout << "Signed Coulomb potential maximum normalized error=" << largest << '\n';
 }
 
-void checkDeposit()
+void checkDeposit(bool budgetTest=false)
 {
   using Vec = FieldVector<Double>;
-  constexpr int nx=12, ny=11, nz=10, depth=3;
-  const EBGridGeometry geometry(nx,ny,nz,0.6,1.3,0.25,0.035);
+  constexpr int depth=3;
   Vec origin; origin[0]=0.18; origin[1]=-0.11; origin[2]=0.52;
-  for (unsigned mask=0; mask<5; ++mask) {
+  for (unsigned mask=0; mask<(budgetTest?6u:5u); ++mask) {
+    // The last case has only a few widely spaced segments. Its patch
+    // alone exceeds the four MiB cap, exercising the exact host fallback.
+    const bool forceHost=mask==5;
+    const int nx=forceHost?68:12, ny=forceHost?68:11, nz=forceHost?68:10;
+    const EBGridGeometry geometry(nx,ny,nz,0.6,1.3,0.25,0.035);
     const bool lower=(mask&1)!=0, upper=(mask&2)!=0;
     std::array<std::vector<double>,3> native[3], actual[3];
     gpu::DepositComponent current[3];
@@ -289,11 +390,13 @@ void checkDeposit()
     }
 
     std::vector<gpu::DepositSegment> batch;
-    for (unsigned n=0;n<2049;++n) {
+    const unsigned orbits=forceHost ? 24 : (budgetTest ? 12001 : 2049);
+    for (unsigned n=0;n<orbits;++n) {
       const double f=(n%29)/31.;
-      const double cx=mask==4?5.+0.5*f:((n%13==0)?0.0:((n%17==0)?nx:5.+0.5*f));
-      const double cy=mask==4?4.+0.3*f:((n%19==0)?ny:4.+0.3*f);
-      const double cz=mask==4?3.+f:((n%11==0)?nz+0.2:((n%7==0)?-0.45:3.+f));
+      const bool far=forceHost && (n%2);
+      const double cx=far ? nx-3. : mask==4?5.+0.5*f:((n%13==0)?0.0:((n%17==0)?nx:5.+0.5*f));
+      const double cy=far ? ny-3. : mask==4?4.+0.3*f:((n%19==0)?ny:4.+0.3*f);
+      const double cz=far ? nz-3. : mask==4?3.+f:((n%11==0)?nz+0.2:((n%7==0)?-0.45:3.+f));
       Vec a,b;
       a[0]=origin[0]+geometry.dx*cx; a[1]=origin[1]+geometry.dy*cy;
       a[2]=origin[2]+geometry.dz*cz;
@@ -331,7 +434,8 @@ void checkDeposit()
     const std::size_t split=batch.size()/3;
     gpu::depositBinomialXZ(batch.data(),split,current,nx,ny,depth,lower,upper);
     gpu::depositBinomialXZ(batch.data()+split,batch.size()-split,current,nx,ny,depth,lower,upper);
-    require(gpu::launchCount()>before,"No batched shaped current kernel launch");
+    require((gpu::launchCount()>before)==!forceHost,"Unexpected device or host deposit path");
+    if (budgetTest && !forceHost) require(gpu::launchCount()-before>6,"Budget did not exercise adaptive contiguous deposits");
     for (unsigned a=0;a<3;++a) for (unsigned region=0;region<3;++region)
       require(std::memcmp(native[a][region].data(),actual[a][region].data(),
                           native[a][region].size()*sizeof(double))==0,
@@ -410,10 +514,46 @@ void checkScreenClock()
   selectGpu(false);
   FiniteRadiationScreen reference(spec); reference.accumulate(path); reference.accumulate(path);
   selectGpu(true);
-  FiniteRadiationScreen onCard(spec); onCard.accumulate(path); onCard.accumulate(path);
+  FiniteRadiationScreen onCard(spec);
+  const auto before=gpu::resourceUsage();
+  onCard.accumulate(path);
+  const auto first=gpu::resourceUsage();
+  onCard.accumulate(path);
+  const auto second=gpu::resourceUsage();
+  const auto fieldBytes=spec.nx*spec.ny*spec.nt*6*sizeof(double);
+  require(first.uploadBytes-before.uploadBytes==second.uploadBytes-first.uploadBytes+fieldBytes,
+          "Resident screen re-uploaded its full field during the second batch");
   const auto& out=onCard.timeField();
+  const auto read=gpu::resourceUsage();
+  require(read.downloadBytes-second.downloadBytes==fieldBytes,"Screen read did not fetch the latest field");
   require(out==reference.timeField(),"Signed radiation field or arrival clock changed");
   require(std::any_of(out.begin(),out.end(),[](double x){return x!=0.;}),"Empty radiation screen check");
+  // The old API returns a live vector reference. Continue on both
+  // backends and make sure even a previously returned view is current.
+  selectGpu(false);
+  reference.accumulate(path);
+  onCard.accumulate(path);
+  require(out==reference.timeField(),"Resident screen failed GPU-to-CPU transition");
+  reference.accumulate(path);
+  selectGpu(true);
+  onCard.accumulate(path);
+  require(out==reference.timeField(),"Previously exposed screen view became stale");
+  // Copy before the first host read, interleave two independent device
+  // owners, move-assign to an object with existing views, then finalize.
+  FiniteRadiationScreen independent(spec);
+  independent.accumulate(path);
+  FiniteRadiationScreen copied=independent;
+  copied.accumulate(path);
+  FiniteRadiationScreen assigned(spec);
+  const auto& assignedView=assigned.timeField();
+  assigned=std::move(copied);
+  selectGpu(false);
+  FiniteRadiationScreen one(spec); one.accumulate(path);
+  require(independent.releaseTimeField()==one.timeField(),"Independent screen lost or mixed batches");
+  one.accumulate(path);
+  require(assignedView==one.timeField() && assigned.releaseTimeField()==one.timeField(),
+          "Screen copy, move or finalize changed the accumulated field");
+  selectGpu(true);
   auto extreme=path[0];
   extreme.x0[0]=-1.e200;
   extreme.x1[0]=1.e200;
@@ -428,16 +568,55 @@ void checkScreenClock()
   std::cout<<"Radiation clock reference matches in "<<out.size()<<" signed components\n";
 }
 
+void checkScreenBudget()
+{
+  const auto initial=gpu::resourceUsage().allocated;
+  for (bool largePixel : {false,true}) {
+    RadiationScreenSpec spec;
+    spec.nx=largePixel ? 1 : 8; spec.ny=largePixel ? 1 : 8;
+    spec.dx=spec.dy=2.e-7; spec.z=1.e-4;
+    spec.nt=largePixel ? 131072 : 4096; spec.timeStep=1.e-15;
+    spec.timeStart=spec.z/299792458.;
+    RadiationSegment s{};
+    s.x0=s.x1={{0.,0.,0.}};
+    s.t0=2.e-15; s.t1=6.e-15; s.u0={{0.,0.,1200.}}; s.u1={{0.001,0.,1200.}};
+    s.charge=1.e-19;
+    const std::vector<RadiationSegment> path(5,s);
+    selectGpu(false);
+    FiniteRadiationScreen reference(spec);
+    reference.accumulate(path); reference.accumulate(path);
+    selectGpu(true);
+    const auto launches=gpu::launchCount();
+    FiniteRadiationScreen limited(spec);
+    limited.accumulate(path); limited.accumulate(path);
+    require((gpu::launchCount()>launches)==!largePixel,"Incorrect tiled or CPU budget fallback");
+    require(limited.releaseTimeField()==reference.timeField(),"Budget fallback changed screen values");
+    require(gpu::resourceUsage().allocated==initial,"Finalized screen retained device memory");
+  }
+  const auto peak=gpu::resourceUsage().peakAllocated;
+  require(peak<=4*1024*1024,"Screen exceeded the process budget");
+  std::cout<<"Tiled GPU and single-pixel CPU fallback exact; peak array bytes="<<peak<<'\n';
+}
+
 } // namespace
 
-int main()
+int main(int argc,char** argv)
 {
   try {
     std::cout << std::scientific << std::setprecision(6);
     selectGpu(true);
     require(aprl::gpu::enabled(), "Device execution was not enabled");
     std::cout << aprl::gpu::configureForRank(0) << '\n';
+    if (argc==2 && std::string(argv[1])=="--deposit-budget") {
+      checkDeposit(true);
+      const auto peak=gpu::resourceUsage().peakAllocated;
+      require(peak<=4*1024*1024,"Deposit exceeded four MiB budget");
+      std::cout<<"Ordered adaptive deposit peak array bytes="<<peak<<'\n';
+      return 0;
+    }
+    if (argc==2 && std::string(argv[1])=="--screen-budget") { checkScreenBudget(); return 0; }
     for (unsigned mask = 0; mask < 4; ++mask) checkFields(mask);
+    checkPairedCowan();
     checkGather();
     checkDeposit();
     checkPotentials();

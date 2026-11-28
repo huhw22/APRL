@@ -127,7 +127,7 @@ namespace aprl
 
     void redistributeParticles();
     void pushDepositAndMigrate();
-    void solveConservativeSourceStep();
+    void solveConservativeSourceStep(std::uint64_t preparedVacuumCurl);
     void commitConservativeElectric();
     bool maybeBalanceParticles();
     bool conservativeLongitudinalHandoff(const ParticleBoundaryHit&,

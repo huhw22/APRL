@@ -1,4 +1,5 @@
 #include "boostframe.h"
+#include "conservative_particle_step.h"
 
 #include <algorithm>
 #include <cmath>
@@ -74,16 +75,7 @@ namespace aprl
   Double BoostFrameTransform::gammaFromProperVelocity(
       const FieldVector<Double>& properVelocity)
   {
-    const Double scale = std::max(
-        1.0, std::max(std::abs(properVelocity[0]),
-                      std::max(std::abs(properVelocity[1]),
-                               std::abs(properVelocity[2]))));
-    const Double inverseScale = 1.0 / scale;
-    const Double ux = properVelocity[0] * inverseScale;
-    const Double uy = properVelocity[1] * inverseScale;
-    const Double uz = properVelocity[2] * inverseScale;
-    return scale * std::sqrt(inverseScale * inverseScale +
-                             ux * ux + uy * uy + uz * uz);
+    return conservative_orbit::gamma(properVelocity);
   }
 
   Double BoostFrameTransform::longitudinalOnlyBetaZ(
@@ -190,8 +182,7 @@ namespace aprl
                                         Double& tLab, Double& zLab) const
   {
     const Double zShift = zBox - boxZOrigin_;
-    zLab = labZOrigin_ +
-      std::fma(gammaBeta_ * c0_, tBox, gamma_ * zShift);
+    zLab = conservative_orbit::labZ(zBox,tBox,boxZOrigin_,labZOrigin_,gamma_,gammaBeta_*c0_);
     tLab = labTimeOrigin_ +
       std::fma(gammaBeta_ / c0_, zShift, gamma_ * tBox);
   }
@@ -210,8 +201,7 @@ namespace aprl
 
   Double BoostFrameTransform::labZFromBoxZT(Double zBox, Double tBox) const
   {
-    return labZOrigin_ + std::fma(
-      gammaBeta_ * c0_, tBox, gamma_ * (zBox - boxZOrigin_));
+    return conservative_orbit::labZ(zBox,tBox,boxZOrigin_,labZOrigin_,gamma_,gammaBeta_*c0_);
   }
 
   Double BoostFrameTransform::labTFromBoxZT(Double zBox, Double tBox) const

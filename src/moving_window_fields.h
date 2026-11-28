@@ -84,6 +84,12 @@ public:
   // CPML histories; then undo its field increment and commit once, without a
   // second Maxwell curl. Normal stepping never enters these methods.
   void previewElectricBoundary(bool enabled);
+#ifdef APRL_HAS_GPU
+  // The production caller has cleared J and excludes field injection between
+  // Faraday and this preview. A zero token requests the ordinary field path.
+  std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields,const EBElectricHaloView& halo);
+  bool installGpuVacuumCurl(EBFieldGrid& fields,std::uint64_t token);
+#endif
   void undoPreviewElectricBoundary(EBFieldGrid& fields);
   void commitPreparedElectricBoundary(EBFieldGrid& fields);
   // Configure before the first beginStep. Disabled by default: no diagnostic

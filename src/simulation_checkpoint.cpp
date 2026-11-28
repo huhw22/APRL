@@ -388,8 +388,9 @@ namespace aprl
         EBConvolutionalPML& pml=dynamic_cast<EBConvolutionalPML&>(fields_->boundary());
         for (std::size_t i=0;i<pml.checkpointHistoryCount();++i)
           {
-            std::vector<Double>& h=pml.checkpointHistory(i);
+            std::vector<Double> h(pml.checkpointHistorySize(i));
             checkpointReader_->readDoubles("cpml/history_"+std::to_string(i),h.data(),h.size());
+            pml.restoreCheckpointHistory(i,h);
           }
       }
     std::vector<unsigned char> bytes=checkpointReader_->readLocalBytes("state/scalars");
@@ -500,7 +501,7 @@ namespace aprl
       {
         const EBConvolutionalPML& pml=dynamic_cast<const EBConvolutionalPML&>(fields_->boundary());
         for (std::size_t i=0;i<pml.checkpointHistoryCount();++i)
-          { const std::vector<Double>& h=pml.checkpointHistory(i);
+          { const auto h=pml.copyCheckpointHistory(i);
             file.writeDoubles("cpml/history_"+std::to_string(i),h.data(),h.size()); }
       }
     file.writeParticles("particles",particles_);

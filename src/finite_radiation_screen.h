@@ -3,10 +3,16 @@
 
 #include <array>
 #include <cstddef>
+#ifdef APRL_HAS_GPU
+#include <memory>
+#endif
 #include <vector>
 
 namespace aprl
 {
+#ifdef APRL_HAS_GPU
+  namespace gpu { class ScreenAccumulator; }
+#endif
   // Physical lab endpoints of a committed forced trajectory segment.
   // Position in m, time in s, proper velocity u=p/(m*c), charge in C.
   struct RadiationSegment
@@ -29,11 +35,18 @@ namespace aprl
   {
   public:
     explicit FiniteRadiationScreen(const RadiationScreenSpec& spec);
+#ifdef APRL_HAS_GPU
+    ~FiniteRadiationScreen();
+    FiniteRadiationScreen(const FiniteRadiationScreen&);
+    FiniteRadiationScreen& operator=(const FiniteRadiationScreen&);
+    FiniteRadiationScreen(FiniteRadiationScreen&&) noexcept;
+    FiniteRadiationScreen& operator=(FiniteRadiationScreen&&);
+#endif
     // Serialize calls on each instance. OpenMP partitions the pixels within a call.
     void accumulate(const std::vector<RadiationSegment>& segments);
     const RadiationScreenSpec& spec() const { return spec_; }
     // [ny,nx,nt,6]: same components, in V/m, mean over each arrival-time bin.
-    const std::vector<double>& timeField() const { return timeField_; }
+    const std::vector<double>& timeField() const;
     // Finalization hands the storage to the caller for in-place MPI reduction.
     // Once the output has been taken, accumulation is closed.
     std::vector<double> releaseTimeField();
@@ -41,7 +54,14 @@ namespace aprl
   private:
     bool released_=false;
     RadiationScreenSpec spec_;
-    std::vector<double> timeField_;
+    mutable std::vector<double> timeField_;
+#ifdef APRL_HAS_GPU
+    void syncHost() const;
+    std::unique_ptr<gpu::ScreenAccumulator> device_;
+    // timeField() returns a live reference to this vector. Subsequent
+    // accumulations must be visible through references already handed out.
+    mutable bool hostViewExposed_=false;
+#endif
   };
 }
 #endif

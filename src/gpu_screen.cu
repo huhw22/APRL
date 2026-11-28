@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <new>
 #include <vector>
 #include <cfloat>
 
@@ -163,7 +164,7 @@ __global__ void pixelRanges(const Ray* rays,unsigned count,Range* ranges,std::si
 }
 // Six lanes own the field components at each time bin. The two bit masks
 // list its hits in a tile of 64 consecutive sources in input order.
-__global__ void accumulate(const Ray* rays,const Range* ranges,unsigned count,std::size_t nt,
+__global__ void accumulateBins(const Ray* rays,const Range* ranges,unsigned count,std::size_t nt,
                            double dt,double* field) {
   const unsigned p=blockIdx.x,lane=threadIdx.x;
   const Range range=ranges[p];
@@ -207,37 +208,95 @@ __global__ void accumulate(const Ray* rays,const Range* ranges,unsigned count,st
 }
 
 }
-void accumulateScreen(const RadiationScreenSpec& spec,const std::vector<radiation::Source>& sources,
-                      const std::vector<radiation::Clock>& clocks,std::vector<double>& field) {
-  struct Scratch {
-    Buffer<radiation::Source> sources;
-    Buffer<Ray> rays;
-    Buffer<Range> ranges;
-    Buffer<Edge> edges;
-    Buffer<Patch> patches;
-    Buffer<unsigned> counters;
-    Buffer<double> field;
-    std::vector<Edge> hostEdges;
-    std::vector<Patch> hostPatches;
-  };
-  static thread_local Scratch scratch;
-  constexpr unsigned maxPairs=262144, threads=128;
+struct ScreenAccumulator::Storage {
+  Buffer<radiation::Source> sources;
+  Buffer<Ray> rays;
+  Buffer<Range> ranges;
+  Buffer<Edge> edges;
+  Buffer<Patch> patches;
+  Buffer<unsigned> counters;
+  Buffer<double> field;
+  std::vector<Edge> hostEdges;
+  std::vector<Patch> hostPatches;
+  bool resident=false,hostStale=false;
+
+  // Only count the growth of reusable buffers. Check the worst case where
+  // every ray needs the extended-precision host clock.
+  template<class T>
+  static std::size_t extra(const Buffer<T>& buffer,std::size_t count) {
+    return count>buffer.capacity() ? (count-buffer.capacity())*sizeof(T) : 0;
+  }
+  std::size_t extraBytes(std::size_t fieldValues,unsigned np,unsigned ns) const {
+    const std::size_t n=static_cast<std::size_t>(np)*ns;
+    return extra(field,fieldValues)+extra(ranges,np)+extra(rays,n)+extra(edges,n)+
+           extra(patches,n)+extra(sources,ns)+extra(counters,2);
+  }
+};
+ScreenAccumulator::ScreenAccumulator():storage_(new Storage) {}
+ScreenAccumulator::~ScreenAccumulator()=default;
+
+void ScreenAccumulator::download(std::vector<double>& field) {
+  if (storage_->hostStale) {
+    storage_->field.download(field.data(),field.size());
+    storage_->hostStale=false;
+  }
+}
+
+bool ScreenAccumulator::accumulate(const RadiationScreenSpec& spec,
+    const std::vector<radiation::Source>& sources,const std::vector<radiation::Clock>& clocks,
+    std::vector<double>& field) {
+  if (sources.empty()) return true;
+  auto& scratch=*storage_;
+  constexpr unsigned maxPairs=262144,threads=128;
   const std::size_t pixels=spec.nx*spec.ny;
-  // Bound transit storage independently of screen dimensions or bunch size.
-  // The time-field buffer is at most 16 MiB or one complete pixel.
-  const std::size_t slab=std::min<std::size_t>(512,std::max<std::size_t>(1,2097152/(6*spec.nt)));
+  const std::size_t pixelValues=spec.nt*6;
+  // A staged field slab normally occupies at most 16 MiB or one whole
+  // pixel. Keep the same geometry on the resident path to preserve ordering.
+  unsigned slab=static_cast<unsigned>(std::min(pixels,std::min<std::size_t>(512,
+                                      std::max<std::size_t>(1,2097152/pixelValues))));
+  unsigned batch=static_cast<unsigned>(std::min<std::size_t>(sources.size(),maxPairs/slab));
+  std::size_t headroom=0;
+  if (scratch.extraBytes(field.size(),slab,batch)!=0) {
+    // Leave headroom for the solver working set and library/driver allocations.
+    headroom=availableDeviceBytes()/2;
+  }
+  const bool keepResident=scratch.resident || scratch.extraBytes(field.size(),slab,batch)<=headroom ||
+    (slab==pixels && scratch.extraBytes(field.size(),1,1)<=headroom);
+  while (scratch.extraBytes(keepResident ? field.size() : slab*pixelValues,slab,batch)>headroom) {
+    if (batch>1) batch=(batch+1)/2;
+    else if (slab>1) slab=(slab+1)/2;
+    else return false;
+  }
+  const std::size_t maxRays=static_cast<std::size_t>(slab)*batch;
+  // Reserve the maximum tile before applying its first ray. A concurrent
+  // budget reservation can then safely hand the whole batch back to the CPU.
+  try {
+    scratch.rays.resize(maxRays);
+    scratch.edges.resize(maxRays);
+    scratch.patches.resize(maxRays);
+    scratch.ranges.resize(slab);
+    scratch.sources.resize(batch);
+    scratch.counters.resize(2);
+    scratch.field.resize(keepResident ? field.size() : slab*pixelValues);
+  } catch (const std::length_error&) {
+    return false;
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+  if (keepResident && !scratch.resident) {
+    scratch.field.upload(field.data(),field.size());
+    scratch.resident=true;
+  }
   for (std::size_t p0=0;p0<pixels;p0+=slab) {
-    const unsigned np=static_cast<unsigned>(std::min(slab,pixels-p0));
-    const std::size_t values=np*spec.nt*6;
-    double* host=field.data()+p0*spec.nt*6;
-    scratch.field.upload(host,values);
-    const unsigned batch=maxPairs/np;
+    const unsigned np=static_cast<unsigned>(std::min<std::size_t>(slab,pixels-p0));
+    const std::size_t values=np*pixelValues;
+    double* host=field.data()+p0*pixelValues;
+    if (!keepResident) scratch.field.upload(host,values);
+    double* tileField=scratch.field.data()+(keepResident ? p0*pixelValues : 0);
     for (std::size_t s0=0;s0<sources.size();s0+=batch) {
       const unsigned ns=static_cast<unsigned>(std::min<std::size_t>(sources.size()-s0,batch));
       const unsigned n=ns*np;
       scratch.sources.upload(sources.data()+s0,ns);
-      scratch.rays.resize(n);
-      scratch.edges.resize(n);
       unsigned counters[2]={};
       scratch.counters.upload(counters,2);
       evaluate<<<(n+threads-1)/threads,threads>>>(scratch.sources.data(),ns,spec.nx,p0,np,
@@ -259,15 +318,16 @@ void accumulateScreen(const RadiationScreenSpec& spec,const std::vector<radiatio
         patchEdges<<<(edgeCount+threads-1)/threads,threads>>>(scratch.rays.data(),scratch.patches.data(),edgeCount);
         checkLaunch("apply finite radiation clock weights");
       }
-      scratch.ranges.resize(np);
       pixelRanges<<<np,threads>>>(scratch.rays.data(),ns,scratch.ranges.data(),spec.nt);
       checkLaunch("bound occupied arrival bins");
       const unsigned groups=static_cast<unsigned>(std::min<std::size_t>(256,(spec.nt+binTile-1)/binTile));
-      accumulate<<<dim3(np,groups),6*binTile>>>(scratch.rays.data(),scratch.ranges.data(),
-        ns,spec.nt,spec.timeStep,scratch.field.data());
+      accumulateBins<<<dim3(np,groups),6*binTile>>>(scratch.rays.data(),scratch.ranges.data(),
+        ns,spec.nt,spec.timeStep,tileField);
       checkLaunch("sum finite radiation by pixel");
+      scratch.hostStale=keepResident;
     }
-    scratch.field.download(host,values);
+    if (!keepResident) scratch.field.download(host,values);
   }
+  return true;
 }
 } }

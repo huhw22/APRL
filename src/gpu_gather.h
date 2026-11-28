@@ -1,7 +1,11 @@
 #ifndef APRL_GPU_GATHER_H
 #define APRL_GPU_GATHER_H
 
+#include "conservative_particle_step.h"
 #include <cstddef>
+#include <memory>
+#include <functional>
+#include <vector>
 
 namespace aprl {
 class EBFieldGrid;
@@ -12,6 +16,7 @@ namespace gpu {
 // the host electric chord and magnetic midpoint samplers, respectively.
 struct GatherChord {
   double start[3], delta[3], middle[3];
+  std::size_t slot=0;
 };
 struct GatherFields {
   double electric[3], magnetic[3];
@@ -20,11 +25,37 @@ struct GatherBox {
   int first[3], last[3]; // inclusive, fully inside all native components
 };
 
+struct TrialSeed {
+  double x[3],u[3],externalE[3],externalB[3],charge,mass;
+};
+struct TrialState { double x[3],u[3]; };
+
+// Gather fields are retained between the post-trial residual calculation and
+// the next trial push. Each coupling owns its own candidate and immutable
+// start states; a second simulation cannot overwrite this device state.
+class TrialOrbits {
+public:
+  TrialOrbits();
+  ~TrialOrbits();
+  TrialOrbits(const TrialOrbits&)=delete;
+  TrialOrbits& operator=(const TrialOrbits&)=delete;
+  bool canSeed(std::size_t count) const;
+  bool begin(const std::vector<TrialSeed>& seeds);
+  bool advance(double time,double dt,unsigned steps,double lightSpeed,std::size_t count,
+               const conservative_orbit::TrialDipole& dipole,
+               const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume);
+  struct Storage;
+private:
+  std::unique_ptr<Storage> storage_;
+  friend bool gatherBinomialXZ(const EBFieldGrid&,const YeeComponent*,const GatherBox&,
+      const GatherChord*,GatherFields*,std::size_t,TrialOrbits*);
+};
+
 // The caller supplies only unclipped chords with at most one crossed plane
 // per dimension and support contained in the native box. Others use the
 // host sampler (including its full physical boundary and MPI semantics).
 bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric,
                       const GatherBox& box, const GatherChord* chords,
-                      GatherFields* result, std::size_t count);
+                      GatherFields* result, std::size_t count,TrialOrbits* cache=nullptr);
 }}
 #endif

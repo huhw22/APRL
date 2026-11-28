@@ -1,4 +1,5 @@
 #include "eb_sources.h"
+#include "conservative_particle_step.h"
 
 #include <algorithm>
 #include <cmath>
@@ -369,7 +370,7 @@ namespace aprl
       }
     if (type == SIMagnetType::UniformDipole)
       {
-        if (z >= 0.0 && z <= length)
+        if (conservative_orbit::insideDipole(z,length))
           {
             fields.magnetic[0] = peakMagneticField * cosineAngle_;
             fields.magnetic[1] = peakMagneticField * sineAngle_;
@@ -501,6 +502,14 @@ namespace aprl
   std::size_t SIFieldSourceSet::prescribedLabMagnetCount() const
   {
     return prescribedLabMagnets_.size();
+  }
+
+  const SIMagneticElement* SIFieldSourceSet::solePrescribedDipole() const
+  {
+    if (prescribedLabWaves_.empty() && prescribedLabMagnets_.size()==1 &&
+        prescribedLabMagnets_[0].type==SIMagnetType::UniformDipole)
+      return &prescribedLabMagnets_[0];
+    return nullptr;
   }
 
   void SIFieldSourceSet::sampleMaxwellIncidentLab(

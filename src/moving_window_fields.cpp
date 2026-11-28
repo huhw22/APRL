@@ -1,4 +1,8 @@
 #include "moving_window_fields.h"
+#ifdef APRL_HAS_GPU
+#include "gpu_fields.h"
+#include "gpu_runtime.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -149,6 +153,7 @@ std::vector<Double> remapNativePlanes(const Double* oldValues,std::size_t plane,
 
 struct MovingWindowFields::Impl {
   struct Boundary : EBConvolutionalPML {
+    using EBConvolutionalPML::hostHistoryForRemap;
     enum class Phase {Idle, Magnetic, Electric, Complete};
     MovingWindowFields::Impl& owner;
     Phase phase=Phase::Idle;
@@ -242,6 +247,17 @@ struct MovingWindowFields::Impl {
       if(owner.rank+1==owner.size){h.upperEx=upper[0].data();h.upperEy=upper[1].data();h.upperEz=upper[2].data();}
       return h;
     }
+#ifdef APRL_HAS_GPU
+    using EBConvolutionalPML::shiftGpuMagneticHistory;
+    std::uint64_t prepareVacuumCurl(EBFieldGrid& f,const EBElectricHaloView& h) {
+      if (owner.size!=1 || owner.discreteObserver || owner.stageObserver ||
+          f.geometry().solver!=EBMaxwellSolver::CowanZ || !gpu::enabled()) return 0;
+      if (phase!=Phase::Magnetic) throw std::logic_error("Moving-window magnetic phase mismatch");
+      const auto token=EBConvolutionalPML::prepareGpuVacuumCurl(f,h);
+      if (token) phase=Phase::Electric;
+      return token;
+    }
+#endif
     void afterMagneticUpdate(EBFieldGrid& f,const EBElectricHaloView& h) override {
       if(phase!=Phase::Magnetic)throw std::logic_error("Moving-window magnetic phase mismatch");
       if(owner.discreteObserver)owner.discreteObserver(owner.discreteContext,"magnetic_curl",f,&h);
@@ -381,7 +397,7 @@ struct MovingWindowFields::Impl {
         throw std::logic_error("Moving-window native field shape changed");
     }
     for(unsigned h=0;h<12;++h)
-      if(boundary->checkpointHistory(h).size()!=histories[h].values)
+      if(boundary->checkpointHistorySize(h)!=histories[h].values)
         throw std::logic_error("Moving-window transverse history layout mismatch");
   }
   long double planeEnergy(const EBFieldGrid& f,std::size_t k) {
@@ -454,8 +470,8 @@ struct MovingWindowFields::Impl {
       const auto& c=component(f,a);const auto plane=multiply(c.nx(),c.ny());
       std::memcpy(send.data()+p.fieldOffsets[a],c.data()+oldK*plane,plane*sizeof(Double));
     }
-    for(unsigned h=0;h<12;++h) {
-      const auto& v=histories[h];const auto& values=boundary->checkpointHistory(h);
+    if (size>1) for(unsigned h=0;h<12;++h) {
+      const auto& v=histories[h];const auto& values=boundary->hostHistoryForRemap(h);
       for(std::size_t slot=0;slot<v.slots;++slot)
         std::memcpy(send.data()+p.historyOffsets[h]+slot*v.row,
           values.data()+(slot*v.layers+oldK)*v.row,v.row*sizeof(Double));
@@ -488,7 +504,14 @@ struct MovingWindowFields::Impl {
     }
     if(reset)for(unsigned a=6;a<9;++a){auto& c=component(f,a);c.fill(0.);report.currentClearedBytes+=c.size()*sizeof(Double);}
     for(unsigned h=0;h<12;++h) {
-      const auto& v=histories[h];auto& values=boundary->checkpointHistory(h);
+      const auto& v=histories[h];
+#ifdef APRL_HAS_GPU
+      if (size==1 && boundary->shiftGpuMagneticHistory(h,v.row,v.layers)) {
+        report.historyMovedBytes+=v.slots*(v.layers-1)*v.row*sizeof(Double);
+        continue;
+      }
+#endif
+      auto& values=boundary->hostHistoryForRemap(h);
       for(std::size_t slot=0;slot<v.slots;++slot) {
         Double* base=values.data()+slot*v.layers*v.row;const auto bytes=(v.layers-1)*v.row*sizeof(Double);
         std::memmove(base+v.row,base,bytes);
@@ -529,6 +552,18 @@ void MovingWindowFields::installBoundary(EBFieldGrid& f) {
   std::unique_ptr<Impl::Boundary> p(new Impl::Boundary(*impl_));
   impl_->boundary=p.get();f.setBoundary(std::move(p));impl_->validate(f);
 }
+#ifdef APRL_HAS_GPU
+std::uint64_t MovingWindowFields::prepareGpuVacuumCurl(EBFieldGrid& f,const EBElectricHaloView& halo) {
+  impl_->validate(f);
+  return impl_->boundary->prepareVacuumCurl(f,halo);
+}
+bool MovingWindowFields::installGpuVacuumCurl(EBFieldGrid& f,std::uint64_t token) {
+  impl_->validate(f);
+  if (!gpu::installCowanVacuumCurl(f,token)) return false;
+  impl_->boundary->afterElectricUpdate(f);
+  return true;
+}
+#endif
 void MovingWindowFields::previewElectricBoundary(bool enabled) {
   if(!impl_->boundary)throw std::logic_error("Missing moving boundary");
   impl_->boundary->electricPreview=enabled;

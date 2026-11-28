@@ -9,6 +9,8 @@ in Lorentz-boosted frames. The primary executable is `aprl`. Electromagnetic
 evolution uses SI electric and magnetic fields directly; scalar and vector
 potentials are not part of the time-advance state.
 
+The GPU research branch supports CUDA and HIP builds, including Hygon DTK. Select the matching CMake backend with `-DAPRL_GPU_BACKEND=CUDA` or `HIP` and set the target architecture for the device. Run `ctest -L gpu` on the target hardware after building the GPU test executables. For a small migration test, `APRL_USE_GPU=1 APRL_GPU_MEMORY_LIMIT_MIB=256` enables the device and caps APRL-managed arrays at 256 MiB per MPI rank. The limit is optional and configurable on larger systems. Start with one rank per GPU and leave separate space for the driver and MPI. The final log reports peak array memory and transfer bytes. [Build and validation guide](docs/zh_CN/GPU.md)
+
 ## Algorithms in 2.1
 
 The installed solver accepts exactly two particle–field coupling algorithms:

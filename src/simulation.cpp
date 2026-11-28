@@ -518,10 +518,15 @@ namespace aprl
         fields_->clearCurrent();
         if(inletConstraintProbe)inletConstraintProbe->begin(*fields_,particles_,localOriginBox_,step_);
         particleBoundary_->beginStep();
+        std::uint64_t preparedVacuumCurl=0;
         if (config_.mesh.movingWindow.enabled)
           {
             const EBElectricHaloView physicalHalo = beginMovingWindowStep();
-            halo_->advanceMagnetic(*fields_, physicalHalo);
+#ifdef APRL_HAS_GPU
+            if (sourceCoupling_ && !incident_)
+              preparedVacuumCurl=movingWindow_->fields->prepareGpuVacuumCurl(*fields_,physicalHalo);
+#endif
+            if (!preparedVacuumCurl) halo_->advanceMagnetic(*fields_, physicalHalo);
           }
         else
           halo_->advanceMagnetic(*fields_);
@@ -542,7 +547,7 @@ namespace aprl
           halo_->communicationSeconds() - communicationStart;
 
         if(particleWorkGeometry_)particleWorkGeometry_->exchangeFields(*fields_,communicator_);
-        if(sourceCoupling_){const Double coupledStart=performanceNow();solveConservativeSourceStep();performanceSeconds_[CouplingTotalStage]+=performanceNow()-coupledStart;}
+        if(sourceCoupling_){const Double coupledStart=performanceNow();solveConservativeSourceStep(preparedVacuumCurl);performanceSeconds_[CouplingTotalStage]+=performanceNow()-coupledStart;}
         else pushDepositAndMigrate();
         if(particleWorkGeometry_)particleWorkGeometry_->finishStep(step_+1);
         if(config_.mesh.movingWindow.referenceSurfaceCurrent)

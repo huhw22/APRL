@@ -12,6 +12,7 @@ namespace radix = cub;
 
 #include <algorithm>
 #include <vector>
+#include <new>
 
 namespace aprl { namespace gpu {
 namespace {
@@ -115,7 +116,7 @@ struct Storage {
   std::vector<double> hostPatch;
 };
 
-double* nativeRow(const DepositComponent& c,unsigned depth,int j,int k) {
+APRL_SHAPE_HOST_DEVICE double* nativeRow(const DepositComponent& c,unsigned depth,int j,int k) {
   double* base=c.local;
   if (k<0) { base=c.lower; k+=static_cast<int>(depth); }
   else if (k>=c.nz) { base=c.upper; k-=c.nz; }
@@ -134,6 +135,71 @@ void transferRows(const DepositGrid& grid,const DepositComponent (&current)[3],
       else std::copy_n(native,p.width,row);
       row+=p.width;
     }
+  }
+}
+
+template<class T>
+std::size_t growth(const Buffer<T>& buffer,std::size_t count) {
+  return count>buffer.capacity() ? (count-buffer.capacity())*sizeof(T) : 0;
+}
+
+// Preflight the whole operation before writing J so a smaller contiguous
+// group can start from the same incoming current. Keep headroom for the
+// other solver arrays. Cached buffers with sufficient capacity cost nothing.
+bool fits(std::size_t bytes) { return !bytes || bytes<=availableDeviceBytes()/2; }
+
+bool prepare(Storage& s,unsigned faces,unsigned count,bool dense,unsigned bits,std::size_t& sortBytes) {
+  const std::size_t pairs=static_cast<std::size_t>(count)*facesPerSegment;
+  const std::size_t terms=dense ? static_cast<std::size_t>(faces)*count : pairs;
+  const std::size_t base=growth(s.devicePatch,faces)+growth(s.segments,count)+growth(s.terms,terms);
+  if (dense) {
+    if (!fits(base)) return false;
+  } else {
+    const auto arrays=base+growth(s.keys,pairs)+growth(s.sortedKeys,pairs)+growth(s.sortedTerms,pairs);
+    if (!fits(arrays)) return false;
+    // CUB/hipCUB's sizing call takes the actual pointer types. Supply valid
+    // distinct addresses even before the first sort has allocated its arrays.
+    s.keys.resize(1); s.sortedKeys.resize(1); s.terms.resize(1); s.sortedTerms.resize(1);
+    const auto query=radix::DeviceRadixSort::SortPairs(nullptr,sortBytes,s.keys.data(),s.sortedKeys.data(),
+          s.terms.data(),s.sortedTerms.data(),static_cast<int>(pairs),0,bits);
+#if defined(__HIPCC__)
+    if (query==hipErrorOutOfMemory) { hipGetLastError(); return false; }
+#else
+    if (query==cudaErrorMemoryAllocation) { cudaGetLastError(); return false; }
+#endif
+    check(query,"size shaped current sort");
+    if (!fits(arrays+growth(s.scratch,sortBytes))) return false;
+    s.keys.resize(pairs); s.sortedKeys.resize(pairs); s.sortedTerms.resize(pairs);
+    s.scratch.resize(sortBytes);
+  }
+  s.terms.resize(terms);
+  s.devicePatch.resize(faces);
+  s.segments.resize(count);
+  return true;
+}
+
+// A tiny residual group may not have room for the minimum GPU radix
+// scratch. Use the same cell-integral and native face ordering on the host.
+struct NativeFaceAdd {
+  const DepositGrid& grid;
+  const double* scale;
+  const DepositComponent* current;
+  unsigned depth;
+
+  APRL_SHAPE_HOST_DEVICE void operator()(unsigned a,long long i,long long j,long long k,double weight) {
+    const Patch& p=grid.components[a];
+    if (scale[a]==0. || i<p.x || i-p.x>=p.width || j<p.y || j-p.y>=p.height ||
+        k<p.z || k-p.z>=p.planes) return;
+    nativeRow(current[a],depth,static_cast<int>(j),static_cast<int>(k))[i]+=scale[a]*weight;
+  }
+};
+
+void depositOnHost(const DepositGrid& grid,const DepositSegment* segments,std::size_t count,
+                   const DepositComponent (&current)[3],unsigned depth) {
+  for (std::size_t n=0;n<count;++n) {
+    const auto& segment=segments[n];
+    NativeFaceAdd add={grid,segment.scale,current,depth};
+    longitudinal_shape::binomialXZSegment(grid,segment.start,segment.delta,segment.first,segment.last,add);
   }
 }
 
@@ -174,17 +240,37 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
   }
   if (!grid.discard) return;
 
+  const unsigned pairs=static_cast<unsigned>(count)*facesPerSegment;
+  const std::size_t denseTerms=static_cast<std::size_t>(grid.discard)*count;
+  const bool dense=grid.discard<=384 && denseTerms<=8*1024*1024 && count>=128;
+  unsigned bits=0;
+  for (unsigned k=grid.discard;k;k>>=1) ++bits;
+  std::size_t sortBytes=0;
+  bool ready=false;
+  try {
+    ready=prepare(s,grid.discard,static_cast<unsigned>(count),dense,bits,sortBytes);
+  } catch (const std::length_error&) {
+    // Another thread may have reserved its buffers since the budget check.
+  } catch (const std::bad_alloc&) {
+    // Recoverable device allocation failure before the first contribution.
+  }
+  if (!ready) {
+    if (count<=64) {
+      depositOnHost(grid,segments,count,current,depth);
+    } else {
+      const auto half=count/2;
+      run(s,segments,half,current,nx,ny,depth,lower,upper);
+      run(s,segments+half,count-half,current,nx,ny,depth,lower,upper);
+    }
+    return;
+  }
+
   s.hostPatch.resize(grid.discard);
   transferRows(grid,current,depth,s.hostPatch.data(),false);
   s.devicePatch.upload(s.hostPatch.data(),s.hostPatch.size());
   s.segments.upload(segments,count);
-  const unsigned pairs=static_cast<unsigned>(count)*facesPerSegment;
   constexpr unsigned threads=128;
-  const std::size_t denseTerms=static_cast<std::size_t>(grid.discard)*count;
-  // Limit the dense table to 64 MiB. Longer or more diffuse patches use the
-  // stable sparse sort, whose workspace scales only with segment count.
-  if (grid.discard<=384 && denseTerms<=8*1024*1024 && count>=128) {
-    s.terms.resize(denseTerms);
+  if (dense) {
     clearDense<<<std::min<std::size_t>(2048,(denseTerms+threads-1)/threads),threads>>>(
         s.terms.data(),static_cast<unsigned>(denseTerms));
     checkLaunch("initialize dense shaped current terms");
@@ -194,22 +280,13 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
     foldDense<<<grid.discard,foldThreads>>>(s.terms.data(),count,s.devicePatch.data());
     checkLaunch("sum dense shaped current contributions");
   } else {
-    s.keys.resize(pairs); s.sortedKeys.resize(pairs);
-    s.terms.resize(pairs); s.sortedTerms.resize(pairs);
     emitContributions<false><<<(count+threads-1)/threads,threads>>>(
         grid,s.segments.data(),count,s.keys.data(),s.terms.data());
     checkLaunch("emit shaped current contributions");
 
     // A stable radix sort retains particle, chord and subsegment order at each
     // face. Start each sequential sum with its original native current.
-    unsigned bits=0;
-    for (unsigned k=grid.discard;k;k>>=1) ++bits;
-    std::size_t bytes=0;
-    check(radix::DeviceRadixSort::SortPairs(nullptr,bytes,s.keys.data(),s.sortedKeys.data(),
-          s.terms.data(),s.sortedTerms.data(),static_cast<int>(pairs),0,bits),
-          "size shaped current sort");
-    s.scratch.resize(bytes);
-    check(radix::DeviceRadixSort::SortPairs(s.scratch.data(),bytes,s.keys.data(),s.sortedKeys.data(),
+    check(radix::DeviceRadixSort::SortPairs(s.scratch.data(),sortBytes,s.keys.data(),s.sortedKeys.data(),
           s.terms.data(),s.sortedTerms.data(),static_cast<int>(pairs),0,bits),
           "sort shaped current by face");
     foldCurrent<<<(pairs+threads-1)/threads,threads>>>(s.sortedKeys.data(),s.sortedTerms.data(),
