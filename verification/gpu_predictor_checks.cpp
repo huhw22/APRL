@@ -151,7 +151,7 @@ void checkResidentCurrent(const std::string& directory, int rank) {
 // Compare clipped currents but full-orbit convergence and replay. One
 // particle in the middle of the input order reaches the artificial side.
 std::vector<long double> certifiedTrial(bool device,bool side,bool fallback,
-                                        const std::string& directory,int rank,bool endpointsOnly=false) {
+                        const std::string& directory,int rank,bool endpointsOnly=false,bool changeCurrent=false) {
   if (setenv("APRL_USE_GPU",device?"1":"0",1)!=0) throw std::runtime_error("Cannot select GPU backend");
   const double h=std::ldexp(1.,-20),dt=.375*h/SI::c;
   EBGridGeometry g(18,18,18,h,h,h,dt);
@@ -173,7 +173,7 @@ std::vector<long double> certifiedTrial(bool device,bool side,bool fallback,
       p.position[d]=origin[d]+(7.+((d+1)*i%23)/16.)*h;
       p.properVelocity[d]=.7-.15*d;
     }
-    if (i==crossing) p.position[0]=(12.-1./32.)*h;
+    if (side && i==crossing) p.position[0]=(12.-1./32.)*h;
   }
   SIFieldSourceSet sources; BoostFrameTransform frame;frame.setFromGamma(1.,SI::c,0.);
   ConservativeSourceCoupling coupling(MPI_COMM_WORLD,directory,false,false,true,true,false,true);
@@ -225,10 +225,28 @@ std::vector<long double> certifiedTrial(bool device,bool side,bool fallback,
   if (device && endpointsOnly && !fallback &&
       gpu::resourceUsage().downloadBytes-beforeReplay!=particles.size()*sizeof(gpu::TrialState))
     throw std::runtime_error("Unobserved replay read more than the committed endpoints");
-  for (auto p:particles) {
-    BorisWork work;coupling.push(p,sources,frame,0.,dt,steps,nullptr,endpointsOnly?nullptr:&work,nullptr);
+  field.clearCurrent();
+  if (changeCurrent) field.jz()(8,8,8)=-0.;
+  auto committed=particles;
+  const bool applied=coupling.tryCommitInterior(committed,sources,frame,0.,dt,steps);
+  if (applied!=(device && endpointsOnly && !side && !fallback && !changeCurrent))
+    throw std::runtime_error("Unexpected reuse of converged grid current");
+  for (std::size_t i=0;i<committed.size();++i) {
+    auto& p=committed[i];
+    BorisWork work;
+    if (!applied) {
+      coupling.push(p,sources,frame,0.,dt,steps,nullptr,endpointsOnly?nullptr:&work,nullptr);
+      if (endpointsOnly && !side) coupling.longitudinalCurrent()->deposit(origin,particles[i].position,p.position,p.charge);
+    }
     for (int d=0;d<3;++d) {result.push_back(p.position[d]);result.push_back(p.properVelocity[d]);}
     result.push_back(work.gridWork);result.push_back(work.totalDeltaK);
+  }
+  if (endpointsOnly && !side) {
+    coupling.completeCurrent();
+    for (unsigned d=0;d<3;++d) {
+      const auto& current=coupling.longitudinalCurrent()->component(d);
+      result.insert(result.end(),current.data(),current.data()+current.size());
+    }
   }
   return result;
 }
@@ -355,6 +373,10 @@ int main(int argc,char** argv) {
       }
       if (certifiedTrial(false,true,false,argv[1],rank,true)!=certifiedTrial(true,true,false,argv[1],rank,true))
         throw std::runtime_error("Endpoint-only committed particle states differ from CPU");
+      for (bool changed:{false,true})
+        if (certifiedTrial(false,false,false,argv[1],rank,true,changed)!=
+            certifiedTrial(true,false,false,argv[1],rank,true,changed))
+          throw std::runtime_error("Reusing converged current changed the committed orbit or current");
       if (!rank) std::cout<<"Certified dense and sparse-side current, residual and replay agree with CPU\n";
     }
     long long tested=0,exact=0,rejected=0,deviceTrials=0;

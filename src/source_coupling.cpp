@@ -36,7 +36,7 @@ struct ConservativeSourceCoupling::Impl {
  bool residentTrialReady=false,initialFieldsDeferred=false;
  bool ordinaryTrial=false,ordinaryResidualDone=false;
  bool endpointReplay=false;
- unsigned long long endpointReplayRows=0;
+ unsigned long long endpointReplayRows=0,reusedCurrentRows=0;
  unsigned long long ordinaryStepPushes=0,ordinaryTotalPushes=0;
  unsigned long long checkedBoundaryRows=0,limitedDepositRows=0;
  std::vector<gpu::BoundaryOrbit> boundaryRows;
@@ -283,7 +283,8 @@ bool ConservativeSourceCoupling::tryInteriorTrial(const Vec& lower,const Vec& up
   if (!s.trialOrbits.certifyInterior(domain,bounds,s.boundaryRows) || (!boundary && !s.boundaryRows.empty())) return false;
   const auto deposit=[&](std::size_t first,std::size_t n) {
     return !n || s.shapedCurrent->depositResidentBatch(s.trialOrbits.resident(),s.origin,
-                                                        bounds.deposit.first,bounds.deposit.last,first,n);
+                                                        bounds.deposit.first,bounds.deposit.last,first,n,
+                                                        s.trialSteps==1 && s.boundaryRows.empty());
   };
   std::size_t first=0;
   // After the first boundary event the current already contains a prefix
@@ -323,6 +324,33 @@ bool ConservativeSourceCoupling::tryInteriorTrial(const Vec& lower,const Vec& up
   s.ordinaryTrial=true;
   s.ordinaryResidualDone=false;
   s.ordinaryStepPushes+=count;
+  return true;
+}
+
+bool ConservativeSourceCoupling::tryCommitInterior(std::vector<RelativisticParticleSI>& particles,
+    const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt,unsigned steps) {
+  auto& s=*impl_;
+  if (!s.replay || !s.endpointReplay || !s.boundaryRows.empty() || s.trialSources!=&sources ||
+      s.trialFrame!=&frame || s.trialTime!=time || s.trialDt!=dt || steps!=1 ||
+      particles.size()!=s.slots.size() || particles.size()!=s.ordinaryStates.size()) return false;
+  // The current was deposited from these initial particles to the certified
+  // converged endpoints. Restore only after checking the complete ordering.
+  for (std::size_t i=0;i<particles.size();++i) {
+    const auto& p=particles[i];
+    const auto& first=s.slots[i].first;
+    if (p.id!=first.id || p.frozen || p.charge!=first.charge || p.mass!=first.mass) return false;
+    for (int d=0;d<3;++d)
+      if (p.position[d]!=first.position[d] || p.properVelocity[d]!=first.properVelocity[d]) return false;
+  }
+  if (!s.shapedCurrent->replayInteriorCurrent()) return false;
+  for (std::size_t i=0;i<particles.size();++i) {
+    auto& p=particles[i];
+    const auto& end=s.ordinaryStates[i];
+    for (int d=0;d<3;++d) { p.position[d]=end.x[d]; p.properVelocity[d]=end.u[d]; }
+    s.slots[i].last=p;
+    s.slots[i].replayed=true;
+  }
+  s.reusedCurrentRows+=particles.size();
   return true;
 }
 
@@ -770,7 +798,8 @@ void ConservativeSourceCoupling::close(std::size_t step){auto& s=*impl_;
  if(gpu::enabled()) std::cout<<"GPU certified interior trial particles on rank "<<s.rank<<": "<<s.ordinaryTotalPushes-s.checkedBoundaryRows<<'\n'
    <<"GPU trial rows sent to physical boundary checks on rank "<<s.rank<<": "<<s.checkedBoundaryRows<<'\n'
    <<"GPU trial rows read for limited deposit scratch on rank "<<s.rank<<": "<<s.limitedDepositRows<<'\n'
-   <<"GPU endpoint-only committed particles on rank "<<s.rank<<": "<<s.endpointReplayRows<<'\n';
+   <<"GPU endpoint-only committed particles on rank "<<s.rank<<": "<<s.endpointReplayRows<<'\n'
+   <<"GPU committed particles reusing converged current on rank "<<s.rank<<": "<<s.reusedCurrentRows<<'\n';
  if(gpu::enabled()) std::cout<<"GPU reduced residual particles on rank "<<s.rank<<": "<<s.reducedResidualRows<<'\n';
  if(gpu::enabled()) std::cout<<"GPU resident residual chords on rank "<<s.rank<<": "<<s.residentGatherChords<<'\n';
 #endif

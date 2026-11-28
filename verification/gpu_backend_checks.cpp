@@ -172,7 +172,10 @@ class TestPairedPML : public EBConvolutionalPML {
 public:
   using EBConvolutionalPML::EBConvolutionalPML;
   using EBConvolutionalPML::prepareGpuVacuumCurl;
-  using EBConvolutionalPML::shiftGpuMagneticHistory;
+  using EBConvolutionalPML::prepareGpuElectricResponse;
+  using EBConvolutionalPML::hasGpuElectricResponse;
+  using EBConvolutionalPML::applyGpuElectricResponse;
+  using EBConvolutionalPML::shiftGpuHistory;
 };
 
 void checkPairedCowan() {
@@ -242,7 +245,7 @@ void checkPairedCowan() {
                              values.begin()+first+layers*row);
           std::fill_n(values.begin()+first,row,0.);
         }
-        require(gpuPML.shiftGpuMagneticHistory(h,row,layers),"Missing resident transverse CPML history");
+        require(gpuPML.shiftGpuHistory(h,row,layers),"Missing resident transverse CPML history");
         const auto shifted=gpuPML.copyCheckpointHistory(h);
         check(values.data(),shifted.data(),shifted.size());
       }
@@ -256,10 +259,152 @@ void checkPairedCowan() {
     if (step==3) {
       const auto& readOnlyPML=gpuPML;
       heldHistory=&readOnlyPML.checkpointHistory(0);
-      require(!gpuPML.shiftGpuMagneticHistory(0,1,1),"Escaped host CPML reference lost coherence");
+      require(!gpuPML.shiftGpuHistory(0,1,1),"Escaped host CPML reference lost coherence");
     }
   }
   std::cout<<"Paired Cowan both curls and restored CPML histories exact values="<<exact<<"/"<<values<<'\n';
+}
+
+void checkPairedElectricCPML() {
+  const EBGridGeometry g(19,11,9,3.e-6,2.5e-6,2.e-6,2.e-6/SI::c,EBMaxwellSolver::CowanZ);
+  EBFieldGrid cpu(g),device(g);
+  EBCPMLParameters p;
+  p.cells[0]=3; p.cells[1]=2;
+  for (auto grid:{&cpu,&device}) {
+    prepareFields(*grid,0);
+    std::unique_ptr<TestPairedPML> pml(new TestPairedPML(g,g.nz,0,p,false,false));
+    for (unsigned h=6;h<12;++h) {
+      auto v=pml->copyCheckpointHistory(h);
+      for (std::size_t i=0;i<v.size();++i) v[i]=std::sin(.09*i+.61*h)/SI::c;
+      pml->restoreCheckpointHistory(h,v);
+    }
+    grid->setBoundary(std::move(pml));
+  }
+  auto& native=static_cast<TestPairedPML&>(cpu.boundary());
+  auto& paired=static_cast<TestPairedPML&>(device.boundary());
+  auto left=fields(cpu),right=fields(device);
+  const auto checkE=[&]() {
+    for (unsigned c=0;c<3;++c)
+      relativePeakError(left[c]->data(),right[c]->data(),left[c]->size(),"paired electric CPML");
+  };
+  for (unsigned step=0;step<4;++step) {
+    std::array<std::vector<double>,6> planes;
+    const auto halo=makeHalos(cpu,3,step,planes);
+    selectGpu(false); cpu.advanceMagnetic(halo);
+    selectGpu(true);
+    const auto token=paired.prepareGpuVacuumCurl(device,halo);
+    paired.prepareGpuElectricResponse(device,token);
+    require(paired.hasGpuElectricResponse()==(step!=3),"Electric CPML reference eligibility");
+    require(gpu::installCowanVacuumCurl(device,token),"Missing paired vacuum field");
+    for (unsigned c=0;c<3;++c)
+      std::copy_n(right[c]->data(),right[c]->size(),left[c]->data());
+    if (step!=3) {
+      std::array<std::vector<double>,6> previous;
+      for (unsigned t=0;t<6;++t) previous[t]=native.copyCheckpointHistory(6+t);
+      native.afterElectricUpdate(cpu);
+      paired.applyGpuElectricResponse(device,false);
+      checkE();
+      for (unsigned t=0;t<6;++t) {
+        const auto beforeCommit=paired.copyCheckpointHistory(6+t);
+        relativePeakError(beforeCommit.data(),previous[t].data(),beforeCommit.size(),"preview history advanced");
+        native.restoreCheckpointHistory(6+t,previous[t]);
+      }
+    }
+    // Change the field between preview and commit, as a converged current does.
+    for (unsigned c=0;c<3;++c) {
+      seed(*left[c],.23*c+step,1.2);
+      seed(*right[c],.23*c+step,1.2);
+    }
+    native.afterElectricUpdate(cpu);
+    if (step==3) paired.afterElectricUpdate(device);
+    else paired.applyGpuElectricResponse(device,true);
+    checkE();
+    for (unsigned t=0;t<6;++t) {
+      auto v=native.copyCheckpointHistory(6+t);
+      const auto u=paired.copyCheckpointHistory(6+t);
+      relativePeakError(v.data(),u.data(),v.size(),"committed electric CPML history");
+      if (step>=2 || v.empty()) continue;
+      const auto& e=*left[t/2];
+      const auto axis=(t/2+1+t%2)%3;
+      const auto row=axis==0 ? e.ny() : e.nx();
+      require(paired.shiftGpuHistory(6+t,row,e.nz()),"Missing resident electric history");
+      for (std::size_t first=0;first<v.size();first+=e.nz()*row) {
+        std::copy_backward(v.begin()+first,v.begin()+first+(e.nz()-1)*row,v.begin()+first+e.nz()*row);
+        std::fill_n(v.begin()+first,row,0.);
+      }
+      native.restoreCheckpointHistory(6+t,v);
+    }
+    if (step==2) {
+      auto& escaped=paired.checkpointHistory(10);
+      auto changed=native.copyCheckpointHistory(10);
+      escaped[1]=changed[1]=-.031/SI::c;
+      native.restoreCheckpointHistory(10,changed);
+    }
+  }
+  std::cout<<"Paired electric CPML preview, current-corrected commit, remap and host view agree\n";
+}
+
+void checkResidentMagnetic() {
+  const EBGridGeometry g(19,11,9,3.e-6,2.5e-6,2.e-6,2.e-6/SI::c,EBMaxwellSolver::CowanZ);
+  const gpu::MagneticHostBox boxes[]={{{2,3,4},{5,6,7}},{{16,8,6},{20,12,10}}};
+  std::vector<double> expected[2][3];
+  selectGpu(true);
+  for (unsigned mode=0;mode<2;++mode) {
+    EBFieldGrid grid(g);
+    prepareFields(grid,0);
+    auto all=fields(grid);
+    gpu::MagneticCPMLMemory histories;
+    const gpu::MagneticCPMLTerm terms[6]={};
+    for (unsigned step=0;step<2;++step) {
+      std::array<std::vector<double>,6> planes;
+      auto halo=makeHalos(grid,3,step,planes);
+      const auto before=gpu::resourceUsage();
+      const auto token=gpu::prepareCowanVacuumCurl(grid,halo,terms,&histories,mode ? &boxes[step] : nullptr);
+      require(token!=0,"Missing vacuum update during magnetic residency test");
+      const auto after=gpu::resourceUsage();
+      std::size_t samples=0;
+      const double* resident[3]={};
+      require(gpu::residentCowanMagnetic(grid,resident)==bool(mode),"Incorrect magnetic grid ownership");
+      for (unsigned d=0;d<3;++d) {
+        auto& b=*all[3+d];
+        if (!mode) expected[step][d].assign(b.data(),b.data()+b.size());
+        else {
+          const auto& box=boxes[step];
+          for (auto k=box.first[2];k<std::min(box.end[2],b.nz());++k)
+            for (auto j=box.first[1];j<std::min(box.end[1],b.ny());++j)
+              for (auto i=box.first[0];i<std::min(box.end[0],b.nx());++i) {
+                ++samples;
+                require(b(i,j,k)==expected[step][d][(k*b.ny()+j)*b.nx()+i],
+                        "Host magnetic patch differs from full Yee component");
+              }
+        }
+      }
+      if (mode) require(after.downloadBytes-before.downloadBytes==samples*sizeof(double),
+                        "Partial magnetic readback transferred unexpected samples");
+      require(gpu::installCowanVacuumCurl(grid,token),"Missing paired electric response");
+      if (step==0) for (unsigned d=0;d<3;++d) {
+        auto& b=*all[3+d];
+        const auto plane=b.nx()*b.ny();
+        std::vector<double> inlet(plane);
+        for (std::size_t i=0;i<plane;++i) inlet[i]=(i+d*.125)*1.e-11;
+        if (mode)
+          require(gpu::shiftCowanMagnetic(grid,d,inlet.data()),"Resident window shift was skipped");
+        else {
+          std::copy_backward(b.data(),b.data()+b.size()-plane,b.data()+b.size());
+          std::copy(inlet.begin(),inlet.end(),b.data());
+        }
+      }
+    }
+    if (mode) {
+      gpu::materializeCowanMagnetic(grid);
+      for (unsigned d=0;d<3;++d) {
+        const auto& b=*all[3+d];
+        require(std::equal(b.data(),b.data()+b.size(),expected[1][d].begin()),
+                "Rematerialized full magnetic field differs after window shift");
+      }
+    }
+  }
+  std::cout<<"Resident magnetic moving patches, window shift and full field agree exactly\n";
 }
 
 void checkGather()
@@ -661,6 +806,8 @@ int main(int argc,char** argv)
     if (argc==2 && std::string(argv[1])=="--reference-budget") { checkLargePotentials(true); return 0; }
     for (unsigned mask = 0; mask < 4; ++mask) checkFields(mask);
     checkPairedCowan();
+    checkPairedElectricCPML();
+    checkResidentMagnetic();
     checkGather();
     checkDeposit();
     checkPotentials();

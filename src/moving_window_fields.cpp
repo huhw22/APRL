@@ -166,32 +166,91 @@ struct MovingWindowFields::Impl {
     bool energyStepFinished=false;
     std::uint64_t queries=0;
     bool electricPreview=false,previewPresent=false;
-    struct PreviewDelta {unsigned axis;std::size_t index;Double value;};
-    std::vector<PreviewDelta> previewDelta;
+    struct PreviewRun {std::size_t first,count,offset;};
+    std::vector<PreviewRun> previewRuns[3];
+    std::vector<Double> previewDelta[3];
     std::vector<std::vector<Double>> previewHistory;
+    bool previewRunsBuilt=false;
 
-    void previewElectric(EBFieldGrid& f) {
-      if(previewPresent)throw std::logic_error("Unconsumed electric boundary preview");
-      previewDelta.clear();
-      for(unsigned a=0;a<3;++a){const auto& v=component(f,a);
-        for(std::size_t k=0;k<v.nz();++k)for(std::size_t j=0;j<v.ny();++j)for(std::size_t i=0;i<v.nx();++i)
-          if(i<=owner.parameters.cells[0]+2||i+owner.parameters.cells[0]+3>=v.nx()||j<=owner.parameters.cells[1]+2||j+owner.parameters.cells[1]+3>=v.ny()||(owner.rank==0&&a<2&&k==0))
-            previewDelta.push_back({a,(k*v.ny()+j)*v.nx()+i,v(i,j,k)});
+    // Native E is contiguous along x. These are exactly the boundary cells
+    // overwritten by the existing preview, including its inlet plane.
+    void makePreviewRuns(EBFieldGrid& f) {
+      for (unsigned a=0;a<3;++a) {
+        const auto& c=component(f,a);
+        const auto bx=owner.parameters.cells[0]+3, by=owner.parameters.cells[1]+3;
+        auto& runs=previewRuns[a];
+        std::size_t count=0;
+        auto add=[&](std::size_t first,std::size_t length) {
+          if (!runs.empty() && runs.back().first+runs.back().count==first)
+            runs.back().count+=length;
+          else runs.push_back({first,length,count});
+          count+=length;
+        };
+        for (std::size_t k=0;k<c.nz();++k) for (std::size_t j=0;j<c.ny();++j) {
+          const auto first=(k*c.ny()+j)*c.nx();
+          if (bx>=c.nx()/2+c.nx()%2 || j<by || j+by>=c.ny() ||
+              (owner.rank==0 && a<2 && k==0)) add(first,c.nx());
+          else {
+            add(first,bx);
+            add(first+c.nx()-bx,bx);
+          }
+        }
+        previewDelta[a].resize(count);
       }
-      const auto count=checkpointHistoryCount();previewHistory.resize(count/2);
-      for(std::size_t h=count/2;h<count;++h)previewHistory[h-count/2]=checkpointHistory(h);
+      previewRunsBuilt=true;
+    }
+    bool hasPreparedResponse() const {
+#ifdef APRL_HAS_GPU
+      return hasGpuElectricResponse();
+#else
+      return false;
+#endif
+    }
+    void applyElectricBoundary(EBFieldGrid& f,bool commit) {
+#ifdef APRL_HAS_GPU
+      if (hasGpuElectricResponse()) { applyGpuElectricResponse(f,commit); return; }
+#else
+      (void)commit;
+#endif
+      EBConvolutionalPML::afterElectricUpdate(f);
+    }
+    void previewElectric(EBFieldGrid& f) {
+      if (previewPresent) throw std::logic_error("Unconsumed electric boundary preview");
+      if (!previewRunsBuilt) makePreviewRuns(f);
+      for (unsigned a=0;a<3;++a)
+        for (const auto& run:previewRuns[a])
+          std::copy_n(component(f,a).data()+run.first,run.count,previewDelta[a].data()+run.offset);
+      const auto count=checkpointHistoryCount();
+      const bool backup=!hasPreparedResponse();
+      if (backup) {
+        previewHistory.resize(count/2);
+        for (std::size_t h=count/2;h<count;++h) previewHistory[h-count/2]=hostHistoryForRemap(h);
+      }
+      auto restore=[&]() {
+        if (backup) for (std::size_t h=count/2;h<count;++h)
+          hostHistoryForRemap(h).swap(previewHistory[h-count/2]);
+      };
       const auto oldQueries=queries;
       try {
-        EBConvolutionalPML::afterElectricUpdate(f);
+        applyElectricBoundary(f,false);
         if(owner.rank==0)for(unsigned a=0;a<2;++a){auto& c=component(f,a);for(std::size_t j=0;j<c.ny();++j)for(std::size_t i=0;i<c.nx();++i)c(i,j,0)=reference(a,i,j,offset,step+1);}
-        for(auto& q:previewDelta)q.value=component(f,q.axis).data()[q.index]-q.value;
-      }catch(...){for(std::size_t h=count/2;h<count;++h)checkpointHistory(h).swap(previewHistory[h-count/2]);queries=oldQueries;throw;}
-      for(std::size_t h=count/2;h<count;++h)checkpointHistory(h).swap(previewHistory[h-count/2]);
-      queries=oldQueries;previewPresent=true;
+        for (unsigned a=0;a<3;++a) for (const auto& run:previewRuns[a]) {
+          const auto* field=component(f,a).data()+run.first;
+          auto* delta=previewDelta[a].data()+run.offset;
+          for (std::size_t i=0;i<run.count;++i) delta[i]=field[i]-delta[i];
+        }
+      } catch (...) { restore(); queries=oldQueries; throw; }
+      restore();
+      queries=oldQueries;
+      previewPresent=true;
     }
     void undoPreview(EBFieldGrid& f) {
       if(!previewPresent)throw std::logic_error("Missing electric boundary preview");
-      for(const auto& q:previewDelta)component(f,q.axis).data()[q.index]-=q.value;
+      for (unsigned a=0;a<3;++a) for (const auto& run:previewRuns[a]) {
+        auto* field=component(f,a).data()+run.first;
+        const auto* delta=previewDelta[a].data()+run.offset;
+        for (std::size_t i=0;i<run.count;++i) field[i]-=delta[i];
+      }
       previewPresent=false;
     }
 
@@ -248,12 +307,18 @@ struct MovingWindowFields::Impl {
       return h;
     }
 #ifdef APRL_HAS_GPU
-    using EBConvolutionalPML::shiftGpuMagneticHistory;
-    std::uint64_t prepareVacuumCurl(EBFieldGrid& f,const EBElectricHaloView& h) {
+    using EBConvolutionalPML::shiftGpuHistory;
+    using EBConvolutionalPML::prepareGpuElectricResponse;
+    std::uint64_t prepareVacuumCurl(EBFieldGrid& f,const EBElectricHaloView& h,const gpu::MagneticHostBox* hostBox) {
       if (owner.size!=1 || owner.discreteObserver || owner.stageObserver ||
           f.geometry().solver!=EBMaxwellSolver::CowanZ || !gpu::enabled()) return 0;
       if (phase!=Phase::Magnetic) throw std::logic_error("Moving-window magnetic phase mismatch");
-      const auto token=EBConvolutionalPML::prepareGpuVacuumCurl(f,h);
+      // Arbitrary user callbacks and energy accounting can sample the entire
+      // magnetic field. Only a declared electric-only completion can run
+      // while the host magnetic mirror contains particle samples alone.
+      if (owner.energy.enabled || owner.beforeInletObserver ||
+          (owner.layerCompletion && !owner.electricOnlyCompletion)) hostBox=nullptr;
+      const auto token=EBConvolutionalPML::prepareGpuVacuumCurl(f,h,hostBox);
       if (token) phase=Phase::Electric;
       return token;
     }
@@ -272,7 +337,7 @@ struct MovingWindowFields::Impl {
       if(electricPreview){previewElectric(f);return;}
       if(owner.discreteObserver)owner.discreteObserver(owner.discreteContext,"electric_curl_local",f,nullptr);
       if(owner.stageObserver)owner.stageObserver(owner.stageContext,"electric_curl_local",f);
-      EBConvolutionalPML::afterElectricUpdate(f);
+      applyElectricBoundary(f,true);
       if(owner.discreteObserver)owner.discreteObserver(owner.discreteContext,"electric_cpml",f,nullptr);
       if(owner.stageObserver)owner.stageObserver(owner.stageContext,"electric_cpml",f);
       if(owner.beforeInletObserver)
@@ -309,7 +374,10 @@ struct MovingWindowFields::Impl {
     }
     std::size_t memoryBytes() const override {
       std::size_t n=EBConvolutionalPML::memoryBytes();
-      for(unsigned a=0;a<3;++a)n+=(lower[a].capacity()+upper[a].capacity())*sizeof(Double);
+      for(unsigned a=0;a<3;++a)n+=(lower[a].capacity()+upper[a].capacity()+
+        previewDelta[a].capacity())*sizeof(Double)+previewRuns[a].capacity()*sizeof(PreviewRun);
+      n+=previewHistory.capacity()*sizeof(std::vector<Double>);
+      for (const auto& h:previewHistory) n+=h.capacity()*sizeof(Double);
       return n;
     }
   };
@@ -341,6 +409,7 @@ struct MovingWindowFields::Impl {
   NewLayerCompletion layerCompletion = nullptr;
   void* layerContext = nullptr;
   bool centerNormalReference = false;
+  bool electricOnlyCompletion = false;
 
   Impl(const EBGridGeometry& g,std::size_t nz,std::size_t local,
        MPI_Comm comm,const EBCPMLParameters& p,MovingWindowReference r,
@@ -466,7 +535,7 @@ struct MovingWindowFields::Impl {
     }
     const auto& p=reset?resetPacket:preservePacket;
     const std::size_t oldK=geometry.nz-1;
-    for(unsigned a=0;a<p.fields;++a) {
+    if(size>1) for(unsigned a=0;a<p.fields;++a) {
       const auto& c=component(f,a);const auto plane=multiply(c.nx(),c.ny());
       std::memcpy(send.data()+p.fieldOffsets[a],c.data()+oldK*plane,plane*sizeof(Double));
     }
@@ -498,6 +567,12 @@ struct MovingWindowFields::Impl {
     for(unsigned a=0;a<p.fields;++a) {
       auto& c=component(f,a);const auto plane=multiply(c.nx(),c.ny());
       const auto bytes=(c.nz()-1)*plane*sizeof(Double);
+#ifdef APRL_HAS_GPU
+      if (a>=3 && a<6 && gpu::shiftCowanMagnetic(f,a-3,receive.data()+p.fieldOffsets[a])) {
+        report.fieldMovedBytes+=bytes;
+        continue;
+      }
+#endif
       std::memmove(c.data()+plane,c.data(),bytes);
       std::memcpy(c.data(),receive.data()+p.fieldOffsets[a],plane*sizeof(Double));
       report.fieldMovedBytes+=bytes;
@@ -506,7 +581,7 @@ struct MovingWindowFields::Impl {
     for(unsigned h=0;h<12;++h) {
       const auto& v=histories[h];
 #ifdef APRL_HAS_GPU
-      if (size==1 && boundary->shiftGpuMagneticHistory(h,v.row,v.layers)) {
+      if (size==1 && boundary->shiftGpuHistory(h,v.row,v.layers)) {
         report.historyMovedBytes+=v.slots*(v.layers-1)*v.row*sizeof(Double);
         continue;
       }
@@ -553,12 +628,14 @@ void MovingWindowFields::installBoundary(EBFieldGrid& f) {
   impl_->boundary=p.get();f.setBoundary(std::move(p));impl_->validate(f);
 }
 #ifdef APRL_HAS_GPU
-std::uint64_t MovingWindowFields::prepareGpuVacuumCurl(EBFieldGrid& f,const EBElectricHaloView& halo) {
+std::uint64_t MovingWindowFields::prepareGpuVacuumCurl(EBFieldGrid& f,const EBElectricHaloView& halo,
+                                                       const gpu::MagneticHostBox* hostBox) {
   impl_->validate(f);
-  return impl_->boundary->prepareVacuumCurl(f,halo);
+  return impl_->boundary->prepareVacuumCurl(f,halo,hostBox);
 }
 bool MovingWindowFields::installGpuVacuumCurl(EBFieldGrid& f,std::uint64_t token) {
   impl_->validate(f);
+  impl_->boundary->prepareGpuElectricResponse(f,token);
   if (!gpu::installCowanVacuumCurl(f,token)) return false;
   impl_->boundary->afterElectricUpdate(f);
   return true;
@@ -584,9 +661,10 @@ void MovingWindowFields::setBeforeInletObserver(
   impl_->beforeInletContext=context;
 }
 void MovingWindowFields::setNewLayerCompletion(NewLayerCompletion completion,void* context,
-                                               bool centerNormalReference) {
+                                               bool centerNormalReference,bool electricOnly) {
   impl_->layerCompletion=completion;impl_->layerContext=context;
   impl_->centerNormalReference=completion && centerNormalReference;
+  impl_->electricOnlyCompletion=completion && electricOnly;
 }
 void MovingWindowFields::setStageObserver(StageObserver observer,void* context) {
   impl_->stageObserver=observer;impl_->stageContext=context;
@@ -658,6 +736,7 @@ std::unique_ptr<MovingWindowFields> MovingWindowFields::repartition(
   next.discreteObserver=old.discreteObserver;next.discreteContext=old.discreteContext;
   next.layerCompletion=old.layerCompletion;next.layerContext=old.layerContext;
   next.centerNormalReference=old.centerNormalReference;
+  next.electricOnlyCompletion=old.electricOnlyCompletion;
   next.boundary->phase=old.boundary->phase;
   next.boundary->established=old.boundary->established;
   next.boundary->step=old.boundary->step;next.boundary->offset=old.boundary->offset;

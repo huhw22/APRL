@@ -2,6 +2,7 @@
 #define APRL_GPU_DEPOSIT_H
 
 #include <cstddef>
+#include <vector>
 
 namespace aprl { namespace gpu {
 
@@ -52,11 +53,20 @@ struct ResidentDeposit {
   const unsigned* references; // nativeSegmentBit | host segment index, or chord index * 4 + cut
 };
 
+struct InteriorCurrentSnapshot {
+  int low[3]{},high[3]{};
+  std::vector<double> incoming,outgoing;
+};
+
+bool replayInteriorCurrent(const InteriorCurrentSnapshot&,const DepositComponent (&current)[3],
+                           int nx,int ny);
+
 // The caller has certified all rows in this range as native interior orbits
 // and supplies enclosing cell indices. False leaves this range unapplied.
 bool depositOrbitBatch(const ResidentOrbits&,std::size_t first,std::size_t count,
                        const DepositGeometry&,const int (&low)[3],const int (&high)[3],
-                       const DepositComponent (&current)[3],int nx,int ny,std::size_t& segments);
+                       const DepositComponent (&current)[3],int nx,int ny,std::size_t& segments,
+                       InteriorCurrentSnapshot* snapshot=nullptr);
 
 std::size_t depositBinomialXZ(const DepositSegment* segments, std::size_t count,
                        const DepositComponent (&current)[3], int nx, int ny,

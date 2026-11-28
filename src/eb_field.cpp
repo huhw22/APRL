@@ -232,6 +232,13 @@ namespace aprl
     validateGeometry();
   }
 
+  EBFieldGrid::~EBFieldGrid()
+  {
+#ifdef APRL_HAS_GPU
+    gpu::abandonCowanMagnetic(*this);
+#endif
+  }
+
   const EBGridGeometry& EBFieldGrid::geometry() const { return geometry_; }
 
   YeeComponent& EBFieldGrid::ex() { return ex_; }
@@ -259,6 +266,10 @@ namespace aprl
   {
     if (!boundary)
       throw std::invalid_argument("E/B boundary operator cannot be null");
+#ifdef APRL_HAS_GPU
+    gpu::materializeCowanMagnetic(*this);
+    gpu::abandonCowanMagnetic(*this);
+#endif
     boundary_ = std::move(boundary);
   }
 
@@ -268,6 +279,9 @@ namespace aprl
 
   void EBFieldGrid::clearFields()
   {
+#ifdef APRL_HAS_GPU
+    gpu::abandonCowanMagnetic(*this);
+#endif
     ex_.fill(0.0); ey_.fill(0.0); ez_.fill(0.0);
     bx_.fill(0.0); by_.fill(0.0); bz_.fill(0.0);
   }
@@ -305,6 +319,10 @@ namespace aprl
 
   void EBFieldGrid::advanceMagnetic(const EBElectricHaloView& halo)
   {
+#ifdef APRL_HAS_GPU
+    gpu::materializeCowanMagnetic(*this);
+    gpu::abandonCowanMagnetic(*this);
+#endif
     if (geometry_.solver == EBMaxwellSolver::CowanZ)
       advanceMagneticCowan(halo);
     else
@@ -592,6 +610,10 @@ namespace aprl
 
   void EBFieldGrid::advanceElectric()
   {
+#ifdef APRL_HAS_GPU
+    gpu::materializeCowanMagnetic(*this);
+    gpu::abandonCowanMagnetic(*this);
+#endif
     const Double curlScale = geometry_.dt / (SI::mu0 * SI::epsilon0);
     const Double currentScale = geometry_.dt / SI::epsilon0;
 

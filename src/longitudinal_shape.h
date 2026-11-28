@@ -100,6 +100,7 @@ class Current {
  std::vector<gpu::ResidentChord> hostChords_;
  gpu::ResidentOrbits residentOrbits_{};
  gpu::DepositGeometry depositGeometry_{};
+ gpu::InteriorCurrentSnapshot committedCurrent_;
  unsigned long long residentSegments_=0;
  std::size_t queuedSegments() const { return references_.empty()?pending_.size():references_.size(); }
  void deviceComponents(gpu::DepositComponent (&current)[3]) {
@@ -229,7 +230,8 @@ public:
 
  bool depositResidentBatch(const gpu::ResidentOrbits& orbits,const FieldVector<Double>& origin,
                            const int (&low)[3],const int (&high)[3],
-                           std::size_t first,std::size_t count) {
+                           std::size_t first,std::size_t count,bool keepForReplay=false) {
+  committedCurrent_.outgoing.clear();
   if (!batchOnDevice_ || !count) return false;
   const auto& g=f_.geometry();
   const std::size_t cells[3]={g.nx,g.ny,g.nz};
@@ -243,9 +245,22 @@ public:
   deviceComponents(current);
   std::size_t segments=0;
   if (!gpu::depositOrbitBatch(orbits,first,count,geometry,low,high,current,
-                              static_cast<int>(g.nx),static_cast<int>(g.ny),segments)) return false;
+                              static_cast<int>(g.nx),static_cast<int>(g.ny),segments,
+                              keepForReplay ? &committedCurrent_ : nullptr)) return false;
   residentSegments_+=segments;
   return true;
+ }
+
+ bool replayInteriorCurrent() {
+  if (committedCurrent_.outgoing.empty()) return false;
+  flushDevice();
+  gpu::DepositComponent current[3];
+  deviceComponents(current);
+  const auto& g=f_.geometry();
+  const bool applied=gpu::replayInteriorCurrent(committedCurrent_,current,
+                                               static_cast<int>(g.nx),static_cast<int>(g.ny));
+  committedCurrent_.outgoing.clear();
+  return applied;
  }
 
  bool depositResident(const gpu::ResidentOrbits& orbits,std::size_t row,

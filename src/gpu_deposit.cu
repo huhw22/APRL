@@ -12,6 +12,7 @@ namespace radix = cub;
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <vector>
 #include <new>
 
@@ -504,9 +505,40 @@ std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
 
 } // namespace
 
+bool replayInteriorCurrent(const InteriorCurrentSnapshot& snapshot,
+                           const DepositComponent (&current)[3],int nx,int ny) {
+  if (snapshot.outgoing.empty()) return false;
+  DepositGrid grid;
+  if (!makePatch(grid,nx,ny,snapshot.low,snapshot.high,current,0,false,false) ||
+      grid.discard!=snapshot.outgoing.size() || grid.discard!=snapshot.incoming.size()) return false;
+  // Trial and commit can have earlier contributions, including inlet sources.
+  // All three components must match before the first output row is replaced.
+  for (unsigned a=0;a<3;++a) {
+    const Patch& p=grid.components[a];
+    std::size_t offset=p.offset;
+    for (int k=0;k<p.planes;++k) for (int j=0;j<p.height;++j) {
+      const auto* row=nativeRow(current[a],0,p.y+j,p.z+k)+p.x;
+      if (std::memcmp(row,snapshot.incoming.data()+offset,p.width*sizeof(double))) return false;
+      offset+=p.width;
+    }
+  }
+  for (unsigned a=0;a<3;++a) {
+    const Patch& p=grid.components[a];
+    std::size_t offset=p.offset;
+    for (int k=0;k<p.planes;++k) for (int j=0;j<p.height;++j) {
+      auto* row=nativeRow(current[a],0,p.y+j,p.z+k)+p.x;
+      std::copy_n(snapshot.outgoing.data()+offset,p.width,row);
+      offset+=p.width;
+    }
+  }
+  return true;
+}
+
 bool depositOrbitBatch(const ResidentOrbits& orbits,std::size_t first,std::size_t count,
                        const DepositGeometry& geometry,const int (&low)[3],const int (&high)[3],
-                       const DepositComponent (&current)[3],int nx,int ny,std::size_t& segments) {
+                       const DepositComponent (&current)[3],int nx,int ny,std::size_t& segments,
+                       InteriorCurrentSnapshot* snapshot) {
+  if (snapshot) snapshot->outgoing.clear();
   if (!count || first>=orbits.count || count>orbits.count-first ||
       count>std::numeric_limits<unsigned>::max()/4) return false;
   DepositGrid grid;
@@ -543,6 +575,12 @@ bool depositOrbitBatch(const ResidentOrbits& orbits,std::size_t first,std::size_
   }
   s.hostPatch.resize(grid.discard);
   transferRows(grid,current,0,s.hostPatch.data(),false);
+  // Only preserve compact patches, using at most one MiB for both images.
+  if (snapshot && grid.discard<=count && grid.discard<=65536) {
+    snapshot->incoming=s.hostPatch;
+    std::copy_n(low,3,snapshot->low);
+    std::copy_n(high,3,snapshot->high);
+  } else snapshot=nullptr;
   s.devicePatch.upload(s.hostPatch.data(),s.hostPatch.size());
   for (unsigned begin=0;begin<blocks;) {
     unsigned end=begin+1;
@@ -556,6 +594,7 @@ bool depositOrbitBatch(const ResidentOrbits& orbits,std::size_t first,std::size_
   }
   s.devicePatch.download(s.hostPatch.data(),s.hostPatch.size());
   transferRows(grid,current,0,s.hostPatch.data(),true);
+  if (snapshot) snapshot->outgoing=s.hostPatch;
   segments=offsets.back();
   return true;
 }

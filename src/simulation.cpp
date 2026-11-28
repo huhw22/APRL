@@ -26,6 +26,10 @@
 #include "discrete_field_ledger.h"
 #include "inlet_constraint_probe.h"
 #include "particle_force_probe.h"
+#ifdef APRL_HAS_GPU
+#include "gpu_fields.h"
+#include "gpu_runtime.h"
+#endif
 
 namespace aprl
 {
@@ -44,6 +48,53 @@ namespace aprl
     const int RETIREMENT_LOWER_COUNT = 720;
     const int RETIREMENT_LOWER_DATA = 721;
     const Double PLANCK_EV_SECOND = 4.135667696e-15;
+
+#ifdef APRL_HAS_GPU
+    // During every trial, including release part-way through a step, a particle
+    // can move at most c*dt. Bound every native magnetic sample a host gather
+    // might use, including clamped interpolation and the x/z binomial stencil.
+    bool magneticParticleBox(const std::vector<RelativisticParticleSI>& particles,
+                             const FieldVector<Double>& origin,const EBGridGeometry& g,
+                             unsigned substeps,gpu::MagneticHostBox& box)
+    {
+      box={};
+      if (particles.empty()) return true;
+      const double spacing[]={g.dx,g.dy,g.dz};
+      const std::size_t cells[]={g.nx,g.ny,g.nz};
+      for (unsigned d=0;d<3;++d) {
+        double low=particles.front().position[d],high=low;
+        for (const auto& particle:particles) {
+          const double x=particle.position[d];
+          if (!std::isfinite(x)) return false;
+          low=std::min(low,x); high=std::max(high,x);
+        }
+        const double travel=SI::c*g.dt;
+        const double scale=std::max({std::abs(low),std::abs(high),std::abs(origin[d]),spacing[d],travel});
+        const double margin=travel+16.*(16.+substeps)*std::numeric_limits<double>::epsilon()*scale;
+        const double a=std::floor(((low-origin[d])-margin)/spacing[d]);
+        const double b=std::ceil(((high-origin[d])+margin)/spacing[d]);
+        if (!std::isfinite(a) || !std::isfinite(b)) return false;
+        const auto clamp=[&](double i) {
+          return static_cast<std::size_t>(std::min(static_cast<double>(cells[d]),std::max(0.,i)));
+        };
+        const auto i=clamp(a),j=clamp(b);
+        // An interpolation cell, half-cell stagger and surrounding gather
+        // stencil fit within four planes on each side, even at the open face.
+        box.first[d]=i-std::min<std::size_t>(i,4);
+        box.end[d]=j+std::min<std::size_t>(cells[d]-j,4)+1;
+      }
+      return true;
+    }
+
+    struct MagneticHostScope {
+      EBFieldGrid* fields;
+      ~MagneticHostScope() {
+        if (!fields) return;
+        try { gpu::materializeCowanMagnetic(*fields); }
+        catch (...) { gpu::abandonCowanMagnetic(*fields); }
+      }
+    };
+#endif
 
     // Resolve an output that may not exist yet, including already-existing
     // symlinked parent directories, for collision checks before any file opens.
@@ -491,6 +542,16 @@ namespace aprl
     performanceWallStart_ = loopWallStart_;
     performanceLastStep_ = step_;
 
+#ifdef APRL_HAS_GPU
+    const bool keepMagnetic=gpu::enabled() && size_==1 && sourceCoupling_ &&
+      config_.mesh.transverseXBinomial3 && config_.mesh.longitudinalBinomial3 &&
+      !config_.mesh.ballisticOutsideTransverse && !config_.particleRetirement.enabled &&
+      !incident_ && !detectors_ && !radiationScreen_ && !config_.energyLedger.enabled &&
+      !config_.trajectory.enabled && !config_.mesh.particleBalance.enabled && !checkpointEnabled_ &&
+      !inletConstraintProbe && !fieldStageAudit && !gridWorkAudit && !discreteLedger &&
+      !particleWorkGeometry_;
+    MagneticHostScope magneticHost{keepMagnetic ? fields_.get() : nullptr};
+#endif
     while (timeBoxSI_ < totalTimeBoxSI_)
       {
         Double stageStart = performanceNow();
@@ -524,8 +585,13 @@ namespace aprl
           {
             const EBElectricHaloView physicalHalo = beginMovingWindowStep();
 #ifdef APRL_HAS_GPU
-            if (sourceCoupling_ && !incident_)
-              preparedVacuumCurl=movingWindow_->fields->prepareGpuVacuumCurl(*fields_,physicalHalo);
+            if (sourceCoupling_ && !incident_) {
+              gpu::MagneticHostBox box;
+              const bool useBox=keepMagnetic && magneticParticleBox(
+                particles_,localOriginBox_,localGeometry_,particleSubsteps_,box);
+              preparedVacuumCurl=movingWindow_->fields->prepareGpuVacuumCurl(
+                *fields_,physicalHalo,useBox ? &box : nullptr);
+            }
 #endif
             if (!preparedVacuumCurl) halo_->advanceMagnetic(*fields_, physicalHalo);
           }
@@ -618,6 +684,9 @@ namespace aprl
           }
       }
 
+#ifdef APRL_HAS_GPU
+    gpu::materializeCowanMagnetic(*fields_);
+#endif
     if(particleWorkGeometry_)particleWorkGeometry_->close();
     if(sourceCoupling_)sourceCoupling_->close(step_);
     ParticleForceProbe::close(rank_,step_,!interrupted_&&configuredStopReached_);
@@ -4960,6 +5029,12 @@ namespace aprl
       !radiationScreen_ && !particleWorkGeometry_;
 #ifdef APRL_HAS_GPU
     if (sourceCoupling_) {
+      if (plainTrial && classifyInterior && size_==1 && pmlCarriers_.empty() &&
+          retirementCarriers_.empty() && sourceCoupling_->tryCommitInterior(
+              particles_,sources_,frame_,timeBoxSI_,globalGeometry_.dt,particleSubsteps_)) {
+        performanceSeconds_[ParticleDepositStage]+=performanceNow()-depositionStart;
+        return;
+      }
       // A restored fixed-point iteration discards its trial particle vector.
       // Full local trial orbits can stay on the device. Physical boundary
       // candidates still enter the original clipped-deposition/carrier path,

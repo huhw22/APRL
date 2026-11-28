@@ -10,6 +10,7 @@
 
 namespace aprl
 {
+  namespace gpu { struct MagneticHostBox; }
   struct EBCPMLParameters
   {
     std::size_t cells[3];
@@ -76,8 +77,12 @@ namespace aprl
     // A bounded moving-window operation, with no reference exposed to callers.
     std::vector<Double>& hostHistoryForRemap(std::size_t index);
 #ifdef APRL_HAS_GPU
-    bool shiftGpuMagneticHistory(std::size_t index,std::size_t row,std::size_t layers);
-    std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields, const EBElectricHaloView& halo);
+    void prepareGpuElectricResponse(EBFieldGrid& fields,std::uint64_t token);
+    bool hasGpuElectricResponse() const;
+    void applyGpuElectricResponse(EBFieldGrid& fields,bool commit);
+    bool shiftGpuHistory(std::size_t index,std::size_t row,std::size_t layers);
+    std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields, const EBElectricHaloView& halo,
+                                       const gpu::MagneticHostBox* hostBox=nullptr);
 #endif
 
   private:

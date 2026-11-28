@@ -296,6 +296,10 @@ namespace aprl
     std::vector<gpu::CPMLPlane> magneticPlanes[3];
     std::unique_ptr<gpu::MagneticCPMLMemory> deviceHistory;
     bool magneticReferenceEscaped=false;
+    std::vector<gpu::CPMLPlane> electricPlanes[3];
+    std::unique_ptr<gpu::ElectricCPMLResponse> electricDeviceHistory;
+    std::vector<double> electricCorrections;
+    bool electricReferenceEscaped=false, electricPrepared=false;
 #endif
     CPMLProfile electricProfile[3];
     std::unique_ptr<CPMLMemoryTerm> magneticTerm[3][3];
@@ -364,6 +368,12 @@ namespace aprl
 #endif
           electricProfile[axis] = makeProfile(
             axis, true, geometry, globalNz, localZCellOffset, parameters);
+#ifdef APRL_HAS_GPU
+          for (auto index : electricProfile[axis].activeIndices) {
+            const auto& c=electricProfile[axis].point[index];
+            electricPlanes[axis].push_back({index,c.inverseKappaMinusOne,c.decay,c.drive});
+          }
+#endif
         }
 
       const unsigned int derivativePairs[6][2] = {
@@ -392,6 +402,15 @@ namespace aprl
       return (index<6 ? magneticTerm[comp][axis] : electricTerm[comp][axis])->history;
     }
 #ifdef APRL_HAS_GPU
+    void materializeElectric() {
+      if (!electricDeviceHistory) return;
+      for (unsigned t=0;t<6;++t) {
+        auto& host=historyAt(6+t);
+        electricDeviceHistory->download(t,host.data(),host.size());
+      }
+      electricDeviceHistory.reset();
+      electricPrepared=false;
+    }
     void materializeMagnetic() {
       if (!deviceHistory) return;
       if (deviceHistory->resident()) for (unsigned i=0;i<6;++i) {
@@ -404,10 +423,13 @@ namespace aprl
     std::size_t memoryBytes() const
     {
       std::size_t result = 0;
+#ifdef APRL_HAS_GPU
+      result+=electricCorrections.capacity()*sizeof(double);
+#endif
       for (unsigned int axis = 0; axis < 3; ++axis)
         {
 #ifdef APRL_HAS_GPU
-          result += magneticPlanes[axis].capacity()*sizeof(gpu::CPMLPlane);
+          result += (magneticPlanes[axis].capacity()+electricPlanes[axis].capacity())*sizeof(gpu::CPMLPlane);
 #endif
           result += magneticProfile[axis].memoryBytes();
           result += electricProfile[axis].memoryBytes();
@@ -438,7 +460,7 @@ namespace aprl
 
 #ifdef APRL_HAS_GPU
   std::uint64_t EBConvolutionalPML::prepareGpuVacuumCurl(
-      EBFieldGrid& fields, const EBElectricHaloView& halo) {
+      EBFieldGrid& fields, const EBElectricHaloView& halo,const gpu::MagneticHostBox* hostBox) {
     gpu::MagneticCPMLTerm terms[6];
     for (unsigned component=0;component<3;++component) {
       for (unsigned side=0;side<2;++side) {
@@ -450,9 +472,59 @@ namespace aprl
     }
     if (!impl_->magneticReferenceEscaped && !impl_->deviceHistory)
       impl_->deviceHistory.reset(new gpu::MagneticCPMLMemory);
-    return gpu::prepareCowanVacuumCurl(fields,halo,terms,impl_->deviceHistory.get());
+    return gpu::prepareCowanVacuumCurl(fields,halo,terms,impl_->deviceHistory.get(),hostBox);
   }
-  bool EBConvolutionalPML::shiftGpuMagneticHistory(std::size_t index,std::size_t row,std::size_t layers) {
+  void EBConvolutionalPML::prepareGpuElectricResponse(EBFieldGrid& fields,std::uint64_t token) {
+    if (!token || impl_->electricReferenceEscaped || impl_->parameters.cells[2] ||
+        impl_->lowerZPhysical || impl_->upperZPhysical) return;
+    gpu::MagneticCPMLTerm terms[6];
+    for (unsigned t=0;t<6;++t) {
+      const unsigned axis=(t/2+1+t%2)%3;
+      const auto& planes=impl_->electricPlanes[axis];
+      auto& history=impl_->historyAt(6+t);
+      terms[t]={planes.data(),planes.size(),history.data(),history.size()};
+    }
+    if (!impl_->electricDeviceHistory) {
+      std::unique_ptr<gpu::ElectricCPMLResponse> pending(new gpu::ElectricCPMLResponse);
+      if (!pending->prepare(fields,token,terms,impl_->electricCorrections)) return;
+      impl_->electricDeviceHistory=std::move(pending);
+    } else if (!impl_->electricDeviceHistory->prepare(fields,token,terms,impl_->electricCorrections)) {
+      return;
+    }
+    impl_->electricPrepared=true;
+  }
+  bool EBConvolutionalPML::hasGpuElectricResponse() const { return impl_->electricPrepared; }
+  void EBConvolutionalPML::applyGpuElectricResponse(EBFieldGrid& fields,bool commit) {
+    std::size_t offset=0;
+    for (unsigned t=0;t<6;++t) {
+      const unsigned comp=t/2, axis=(comp+1+t%2)%3;
+      auto& term=*impl_->electricTerm[comp][axis];
+      if (term.history.empty()) continue;
+      const auto& profile=impl_->electricProfile[axis];
+      auto& target=electricComponent(fields,comp);
+      const auto nx=target.nx(),ny=target.ny();
+      const std::size_t begin[3]={comp!=0,comp!=1,0};
+      const std::size_t end[3]={nx-begin[0],ny-begin[1],target.nz()};
+      const auto* corrections=impl_->electricCorrections.data()+offset;
+      auto* values=target.data();
+      forActivePoints(profile,begin,end,[&](std::size_t i,std::size_t j,std::size_t k) {
+        const auto base=term.baseByAxisIndex[axis==0 ? i : j];
+        const auto cross=axis==0 ? k*ny+j : k*nx+i;
+        values[(k*ny+j)*nx+i]+=corrections[base+cross];
+      });
+      offset+=term.history.size();
+    }
+    impl_->termination.afterElectricUpdate(fields);
+    if (commit) {
+      impl_->electricDeviceHistory->commit();
+      impl_->electricPrepared=false;
+    }
+  }
+  bool EBConvolutionalPML::shiftGpuHistory(std::size_t index,std::size_t row,std::size_t layers) {
+    if (index>=6 && index<12 && impl_->electricDeviceHistory) {
+      impl_->electricDeviceHistory->shiftWindow(static_cast<unsigned>(index-6),row,layers);
+      return true;
+    }
     return index<6 && impl_->deviceHistory && impl_->deviceHistory->shiftWindow(
       static_cast<unsigned>(index),row,layers);
   }
@@ -462,6 +534,8 @@ namespace aprl
       EBFieldGrid& fields, const EBElectricHaloView& halo)
   {
 #ifdef APRL_HAS_GPU
+    gpu::materializeCowanMagnetic(fields);
+    gpu::abandonCowanMagnetic(fields);
     impl_->materializeMagnetic();
 #endif
     const EBGridGeometry& geometry = fields.geometry();
@@ -527,6 +601,10 @@ namespace aprl
 
   void EBConvolutionalPML::afterElectricUpdate(EBFieldGrid& fields)
   {
+#ifdef APRL_HAS_GPU
+    gpu::materializeCowanMagnetic(fields);
+    impl_->materializeElectric();
+#endif
     const EBGridGeometry& geometry = fields.geometry();
     const Double curlScale = geometry.dt /
       (SI::mu0 * SI::epsilon0);
@@ -613,6 +691,11 @@ namespace aprl
   std::vector<Double> EBConvolutionalPML::copyCheckpointHistory(std::size_t index) const {
     const auto& host=impl_->historyAt(index);
 #ifdef APRL_HAS_GPU
+    if (index>=6 && impl_->electricDeviceHistory) {
+      std::vector<Double> values(host.size());
+      impl_->electricDeviceHistory->download(static_cast<unsigned>(index-6),values.data(),values.size());
+      return values;
+    }
     if (index<6 && impl_->deviceHistory && impl_->deviceHistory->resident()) {
       std::vector<Double> values(host.size());
       impl_->deviceHistory->download(static_cast<unsigned>(index),values.data(),values.size());
@@ -626,14 +709,14 @@ namespace aprl
     auto& host=impl_->historyAt(index);
     if (values.size()!=host.size()) throw std::invalid_argument("CPML checkpoint history size changed");
 #ifdef APRL_HAS_GPU
-    if (index<6) impl_->materializeMagnetic();
+    if (index<6) impl_->materializeMagnetic(); else impl_->materializeElectric();
 #endif
     std::copy(values.begin(),values.end(),host.begin());
   }
 
   std::vector<Double>& EBConvolutionalPML::hostHistoryForRemap(std::size_t index) {
 #ifdef APRL_HAS_GPU
-    if (index<6) impl_->materializeMagnetic();
+    if (index<6) impl_->materializeMagnetic(); else impl_->materializeElectric();
 #endif
     return impl_->historyAt(index);
   }
@@ -643,6 +726,9 @@ namespace aprl
     if (index<6) {
       impl_->materializeMagnetic();
       impl_->magneticReferenceEscaped=true;
+    } else {
+      impl_->materializeElectric();
+      impl_->electricReferenceEscaped=true;
     }
 #endif
     return impl_->historyAt(index);
@@ -687,7 +773,7 @@ namespace aprl
     const NativeZHistoryLayout layout = nativeZHistoryLayout(index);
     const unsigned int derivative[6] = {1, 2, 2, 0, 0, 1};
 #ifdef APRL_HAS_GPU
-    if (index<6) impl_->materializeMagnetic();
+    if (index<6) impl_->materializeMagnetic(); else impl_->materializeElectric();
 #endif
     const auto& history=impl_->historyAt(index);
     std::vector<Double> packed(history.size());
@@ -712,7 +798,7 @@ namespace aprl
   {
     const NativeZHistoryLayout layout = nativeZHistoryLayout(index);
 #ifdef APRL_HAS_GPU
-    if (index<6) impl_->materializeMagnetic();
+    if (index<6) impl_->materializeMagnetic(); else impl_->materializeElectric();
 #endif
     auto& history=impl_->historyAt(index);
     if (packed.size() != history.size())

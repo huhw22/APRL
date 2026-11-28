@@ -87,7 +87,8 @@ public:
 #ifdef APRL_HAS_GPU
   // The production caller has cleared J and excludes field injection between
   // Faraday and this preview. A zero token requests the ordinary field path.
-  std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields,const EBElectricHaloView& halo);
+  std::uint64_t prepareGpuVacuumCurl(EBFieldGrid& fields,const EBElectricHaloView& halo,
+                                     const gpu::MagneticHostBox* hostBox=nullptr);
   bool installGpuVacuumCurl(EBFieldGrid& fields,std::uint64_t token);
 #endif
   void undoPreviewElectricBoundary(EBFieldGrid& fields);
@@ -105,7 +106,8 @@ public:
   // With centered normal matching, the two Ez half-cells have the same
   // face average as the reference after completion of the interior half-cell.
   void setNewLayerCompletion(NewLayerCompletion completion,void* context,
-                             bool centerNormalReference = false);
+                             bool centerNormalReference = false,
+                             bool electricOnly = false);
   using StageObserver = void (*)(void*, const char*, const EBFieldGrid&);
   void setStageObserver(StageObserver observer, void* context);
   using DiscreteObserver = void (*)(void*, const char*, const EBFieldGrid&,

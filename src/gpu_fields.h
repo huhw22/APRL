@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace aprl
 {
@@ -12,6 +13,14 @@ namespace aprl
 
   namespace gpu
   {
+    // Half-open native Yee indices required by host particle samplers during
+    // a single field step. Empty dimensions request no magnetic samples.
+    struct MagneticHostBox { std::size_t first[3], end[3]; };
+    void materializeCowanMagnetic(EBFieldGrid&);
+    void abandonCowanMagnetic(EBFieldGrid&) noexcept;
+    bool residentCowanMagnetic(const EBFieldGrid&,const double* (&values)[3]);
+    bool shiftCowanMagnetic(EBFieldGrid&,unsigned component,const double* inlet);
+
     struct CPMLPlane {
       std::size_t index;
       double inverseKappaMinusOne, decay, drive;
@@ -34,14 +43,32 @@ namespace aprl
       struct Storage;
       std::unique_ptr<Storage> storage_;
       friend std::uint64_t prepareCowanVacuumCurl(EBFieldGrid&,const EBElectricHaloView&,
-                                  const MagneticCPMLTerm (&)[6],MagneticCPMLMemory*);
+                                  const MagneticCPMLTerm (&)[6],MagneticCPMLMemory*,const MagneticHostBox*);
+    };
+
+    // The conservative replay previews a boundary before applying it to the
+    // final current-corrected E. Both uses share B and the incoming histories.
+    class ElectricCPMLResponse {
+    public:
+      ElectricCPMLResponse();
+      ~ElectricCPMLResponse();
+      bool prepare(EBFieldGrid&,std::uint64_t,const MagneticCPMLTerm (&terms)[6],
+                   std::vector<double>& signedCorrections);
+      void commit();
+      void download(unsigned term,double* host,std::size_t count) const;
+      void shiftWindow(unsigned term,std::size_t row,std::size_t layers);
+    private:
+      struct Storage;
+      std::unique_ptr<Storage> storage_;
     };
 
     // A single-rank conservative field step has J=0 until its first trial.
-    // Return a token for the already evaluated vacuum curl. CPU callers can
-    // still sample the corrected B and the original E before installing it.
+    // With a host box, only those corrected B samples are valid on the CPU
+    // until materializeCowanMagnetic. The caller owns that sampling contract
+    // across each window shift. With no box the entire host B is current.
     std::uint64_t prepareCowanVacuumCurl(EBFieldGrid& fields, const EBElectricHaloView& halo,
-                                        const MagneticCPMLTerm (&terms)[6],MagneticCPMLMemory* histories);
+                                        const MagneticCPMLTerm (&terms)[6],MagneticCPMLMemory* histories,
+                                        const MagneticHostBox* hostBox=nullptr);
     bool installCowanVacuumCurl(EBFieldGrid& fields, std::uint64_t token);
 
     void advanceMagneticCowan(EBFieldGrid& fields, const EBElectricHaloView& halo);

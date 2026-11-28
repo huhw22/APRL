@@ -299,7 +299,7 @@ void Simulation::installMovingWindowBoundary() {
   movingWindow_->fields->enableEnergyLedger(config_.energyLedger.enabled);
   if(config_.mesh.movingWindow.inletChargeMatch) {
     movingWindow_->inletCompletion.reset(new ChargeMatchedInlet(localGeometry_,config_.boundary.cpml.cells[0],config_.boundary.cpml.cells[1],config_.mesh.longitudinalQuintic,config_.mesh.longitudinalNotch,config_.mesh.longitudinalBinomial3,config_.mesh.transverseXBinomial3));
-    movingWindow_->fields->setNewLayerCompletion(&Simulation::completeMovingInletLayer,this,true);
+    movingWindow_->fields->setNewLayerCompletion(&Simulation::completeMovingInletLayer,this,true,true);
     if(rank_==0&&config_.energyLedger.enabled) {
       movingWindow_->inletCompletionLedger.open(config_.mesh.movingWindow.referenceDirectory+"/inlet-charge-match.csv");
       if(!movingWindow_->inletCompletionLedger)throw std::runtime_error("Cannot create inlet charge-match ledger");

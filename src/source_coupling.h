@@ -35,6 +35,8 @@ public:
   // On acceptance their end states are needed on the host only at replay.
   bool tryInteriorTrial(const FieldVector<Double>& lower,const FieldVector<Double>& upper,
       const std::function<void(std::size_t,const RelativisticParticleSI&)>& boundary={});
+  bool tryCommitInterior(std::vector<RelativisticParticleSI>&,const SIFieldSourceSet&,
+                         const BoostFrameTransform&,Double time,Double dt,unsigned substeps);
   unsigned long long deviceTrialPushes() const;
   bool depositDeviceTrial(std::size_t slotHint,const RelativisticParticleSI& before,
                           const RelativisticParticleSI& after);

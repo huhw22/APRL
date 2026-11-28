@@ -1,5 +1,6 @@
 #include "gpu_runtime.h"
 #include "gpu_gather.h"
+#include "gpu_fields.h"
 #include "residual_extended.h"
 #include "conservative_particle_step.h"
 #include "binomial_xz_segment.h"
@@ -17,6 +18,14 @@ struct GatherGrid {
   int first[3];
   std::size_t width, height, volume;
   const double* fields;
+  struct MagneticLattice {
+    const double* values;
+    std::size_t width,height;
+    int first[3];
+    __device__ const double* row(int x,int y,int z) const {
+      return values+((std::size_t(z-first[2])*height+(y-first[1]))*width+(x-first[0]));
+    }
+  } magnetic[3];
 
   APRL_SHAPE_HOST_DEVICE std::size_t index(int axis, int i, int j, int k) const {
     return axis*volume +
@@ -87,8 +96,9 @@ __global__ void gatherParticles(GatherGrid grid, const GatherChord* chords,
       const double wy[2]={1.-fraction[1],fraction[1]};
       for (int k=0;k<4;++k) for (int j=0;j<2;++j) {
         double row=0.;
+        const auto* values=grid.magnetic[a].row(cell[0]-1,cell[1]+j,cell[2]-1+k);
         for (int i=0;i<4;++i)
-          row+=wx[i]*grid.fields[grid.index(3+a,cell[0]-1+i,cell[1]+j,cell[2]-1+k)];
+          row+=wx[i]*values[i];
         value.magnetic[a]+=wz[k]*wy[j]*row;
       }
     }
@@ -501,6 +511,10 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   static thread_local Workspace standalone;
   Workspace& storage=cache ? cache->storage_->gather : standalone;
   auto& target=reduction ? storage.other() : storage.current();
+  const double* deviceB[3]={};
+  const bool residentB=residentCowanMagnetic(fields,deviceB);
+  const int packedComponents=residentB ? 3 : 6;
+  const std::size_t packedValues=packedComponents*grid.volume;
   const auto chunkCount=1+(count-1)/residualChunk;
   std::size_t extra=0;
   const auto room=[&](std::size_t requested,std::size_t capacity,std::size_t element) {
@@ -517,11 +531,11 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
         !room(chunkCount,s.residualChunks.capacity(),sizeof(ResidualChunk)) ||
         !room(4,s.reduced.capacity(),sizeof(double))) return false;
   }
-  if (!room(6*grid.volume,storage.deviceFields.capacity(),sizeof(double)) ||
+  if (!room(packedValues,storage.deviceFields.capacity(),sizeof(double)) ||
       !room(count,storage.chords.capacity(),sizeof(GatherChord)) ||
       !room(count,target.capacity(),sizeof(GatherFields)) ||
       (extra && extra>availableDeviceBytes())) return false;
-  if (!reserveOptional(storage.deviceFields,6*grid.volume) ||
+  if (!reserveOptional(storage.deviceFields,packedValues) ||
       !reserveOptional(storage.chords,count) || !reserveOptional(target,count)) return false;
   if (reduction) {
     auto& s=*cache->storage_;
@@ -530,8 +544,8 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   }
   const YeeComponent* native[6]={&fields.ex(),&fields.ey(),&fields.ez(),
                                  &fields.bx(),&fields.by(),&fields.bz()};
-  storage.hostFields.resize(6*grid.volume);
-  for (int a=0;a<6;++a) {
+  storage.hostFields.resize(packedValues);
+  for (int a=0;a<packedComponents;++a) {
     const auto& f=*native[a];
     for (int k=box.first[2];k<=box.last[2];++k)
       for (int j=box.first[1];j<=box.last[1];++j) {
@@ -548,6 +562,13 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   }
   storage.deviceFields.upload(storage.hostFields.data(),storage.hostFields.size());
   grid.fields=storage.deviceFields.data();
+  for (int a=0;a<3;++a) {
+    auto& b=grid.magnetic[a];
+    b.values=residentB ? deviceB[a] : grid.fields+(a+3)*grid.volume;
+    b.width=residentB ? native[a+3]->nx() : grid.width;
+    b.height=residentB ? native[a+3]->ny() : grid.height;
+    if (!residentB) std::copy_n(box.first,3,b.first);
+  }
   const unsigned int threads=128;
   const unsigned int blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(count-1)/threads));
   ChordFrame frame={};
