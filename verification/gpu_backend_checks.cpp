@@ -402,8 +402,8 @@ void checkDeposit(bool budgetTest=false)
       double dz=n%3==0?-0.82:0.71;
       if (tiled) {
         cx=3.2+n%3+0.05*f;
-        cy=3.3+(n/3)%2+0.05*f;
-        cz=3.5+(n/6)%3+0.05*f;
+        cy=3.3+(n/3)%3+0.05*f;
+        cz=3.5+(n/9)%3+0.05*f;
         dz=n%3==0?-0.22:0.21;
       }
       Vec a,b;
@@ -446,8 +446,11 @@ void checkDeposit(bool budgetTest=false)
     gpu::depositBinomialXZ(batch.data()+split,batch.size()-split,current,nx,ny,depth,lower,upper);
     if (tiled) {
       const auto after=gpu::resourceUsage();
-      require(batch.size()==orbits && gpu::launchCount()-before>=6,
-              "Oversized compact patch did not use multiple device tiles");
+      require(batch.size()==orbits, "Compact test chords crossed a cell");
+      require(after.downloadBytes-beforeResources.downloadBytes==348*sizeof(double),
+              "Compact test did not cover 348 native faces");
+      require(gpu::launchCount()-before>=6,
+              "Oversized compact patch launched "+std::to_string(gpu::launchCount()-before)+" kernels");
       require(after.downloads-beforeResources.downloads==1 && after.uploads-beforeResources.uploads==2,
               "Compact deposition tiles did not share a single current transfer");
     }
