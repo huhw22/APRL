@@ -965,6 +965,13 @@ endif()
 add_dependencies(verify_required_no_mpi aprl_reference_checks)
 
 if(NOT APRL_GPU_BACKEND STREQUAL "NONE")
+  set_source_files_properties(gpu_memory_budget.cu PROPERTIES LANGUAGE ${APRL_GPU_BACKEND})
+  add_executable(aprl_gpu_memory_budget gpu_memory_budget.cu)
+  target_link_libraries(aprl_gpu_memory_budget PRIVATE direct_eb_core)
+  set_target_properties(aprl_gpu_memory_budget PROPERTIES ${APRL_GPU_BACKEND}_STANDARD 14)
+  add_test(NAME gpu.memory.budget COMMAND aprl_gpu_memory_budget)
+  set_tests_properties(gpu.memory.budget PROPERTIES LABELS "gpu" TIMEOUT 30
+    ENVIRONMENT "APRL_GPU_MEMORY_LIMIT_MIB=4")
   add_executable(aprl_gpu_backend_checks gpu_backend_checks.cpp)
   target_link_libraries(aprl_gpu_backend_checks PRIVATE direct_eb_core)
   add_test(NAME gpu.backend.native COMMAND aprl_gpu_backend_checks)

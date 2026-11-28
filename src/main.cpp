@@ -78,8 +78,7 @@ int main(int argc, char** argv)
           MPI_Comm_rank(local, &localRank);
           MPI_Comm_free(&local);
           const std::string device = aprl::gpu::configureForRank(localRank);
-          aprl::logRoot(MPI_COMM_WORLD, "GPU selected on rank 0: " + device +
-            "; supports Cowan field updates and open reference potential");
+          aprl::logRoot(MPI_COMM_WORLD, "GPU selected on rank 0: " + device);
         }
       aprl::configureComputeThreads(providedThreadLevel);
       aprl::SimulationConfig config =
@@ -116,12 +115,19 @@ int main(int argc, char** argv)
             simulation.solve();
             if (useGpu)
               {
-                const unsigned long long localLaunches = aprl::gpu::launchCount();
-                unsigned long long totalLaunches = 0;
-                MPI_Reduce(&localLaunches, &totalLaunches, 1, MPI_UNSIGNED_LONG_LONG,
-                           MPI_SUM, 0, MPI_COMM_WORLD);
-                if (rank == 0)
-                  std::cout << "GPU kernel launches across ranks: " << totalLaunches << std::endl;
+                const auto usage=aprl::gpu::resourceUsage();
+                const unsigned long long local[]={aprl::gpu::launchCount(),usage.uploadBytes,
+                  usage.downloadBytes,usage.uploads,usage.downloads};
+                unsigned long long total[5]={},peak=0;
+                const unsigned long long localPeak=usage.peakAllocated;
+                MPI_Reduce(local,total,5,MPI_UNSIGNED_LONG_LONG,MPI_SUM,0,MPI_COMM_WORLD);
+                MPI_Reduce(&localPeak,&peak,1,MPI_UNSIGNED_LONG_LONG,MPI_MAX,0,MPI_COMM_WORLD);
+                if (rank==0) {
+                  std::cout << "GPU kernel launches across ranks: " << total[0] << '\n'
+                            << "[gpu-resources] max_rank_array_peak_bytes=" << peak
+                            << " h2d_bytes=" << total[1] << " d2h_bytes=" << total[2]
+                            << " h2d_calls=" << total[3] << " d2h_calls=" << total[4] << std::endl;
+                }
               }
 
             if (rank == 0)

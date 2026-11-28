@@ -17,6 +17,8 @@ bool enabled() {
 #endif
 }
 #ifndef APRL_HAS_GPU
+ResourceUsage resourceUsage() { return {}; }
+std::size_t availableDeviceBytes() { return 0; }
 std::uint64_t launchCount() { return 0; }
 std::string configureForRank(int) { return "CPU"; }
 #endif

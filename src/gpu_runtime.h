@@ -1,11 +1,17 @@
 #ifndef APRL_GPU_RUNTIME_H
 #define APRL_GPU_RUNTIME_H
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace aprl { namespace gpu {
+struct ResourceUsage {
+  std::uint64_t allocated, peakAllocated, uploadBytes, downloadBytes, uploads, downloads;
+};
 bool enabled();
+ResourceUsage resourceUsage();
+std::size_t availableDeviceBytes();
 std::uint64_t launchCount();
 std::string configureForRank(int nodeRank);
 } }
@@ -24,25 +30,9 @@ namespace aprl { namespace gpu {
 #if defined(__HIPCC__)
 using Error = hipError_t;
 inline const char* errorString(Error e) { return hipGetErrorString(e); }
-inline Error allocate(void** p, std::size_t n) { return hipMalloc(p,n); }
-inline Error release(void* p) { return hipFree(p); }
-inline Error toDevice(void* d, const void* h, std::size_t n) {
-  return hipMemcpy(d,h,n,hipMemcpyHostToDevice);
-}
-inline Error toHost(void* h, const void* d, std::size_t n) {
-  return hipMemcpy(h,d,n,hipMemcpyDeviceToHost);
-}
 #else
 using Error = cudaError_t;
 inline const char* errorString(Error e) { return cudaGetErrorString(e); }
-inline Error allocate(void** p, std::size_t n) { return cudaMalloc(p,n); }
-inline Error release(void* p) { return cudaFree(p); }
-inline Error toDevice(void* d, const void* h, std::size_t n) {
-  return cudaMemcpy(d,h,n,cudaMemcpyHostToDevice);
-}
-inline Error toHost(void* h, const void* d, std::size_t n) {
-  return cudaMemcpy(h,d,n,cudaMemcpyDeviceToHost);
-}
 #endif
 
 inline void check(Error error, const char* operation) {
@@ -50,6 +40,11 @@ inline void check(Error error, const char* operation) {
     throw std::runtime_error(std::string(operation) + ": " + errorString(error));
 }
 void checkLaunch(const char* operation);
+void checkReplacementBudget(std::size_t oldBytes,std::size_t newBytes);
+void* allocateBuffer(std::size_t bytes);
+Error releaseBuffer(void* p,std::size_t bytes) noexcept;
+Error toDevice(void* d,const void* h,std::size_t bytes);
+Error toHost(void* h,const void* d,std::size_t bytes);
 
 template<class T>
 class Buffer {
@@ -57,20 +52,20 @@ public:
   Buffer() = default;
   Buffer(const Buffer&) = delete;
   Buffer& operator=(const Buffer&) = delete;
-  ~Buffer() { if (ptr_) release(ptr_); }
+  ~Buffer() { if (ptr_) releaseBuffer(ptr_,capacity_*sizeof(T)); }
+  std::size_t capacity() const { return capacity_; }
   void resize(std::size_t count) {
     if (count <= capacity_) return;
     if (count > std::numeric_limits<std::size_t>::max()/sizeof(T))
       throw std::length_error("GPU buffer exceeds addressable memory");
     // Callers repopulate a growing scratch buffer before reading it.
+    checkReplacementBudget(capacity_*sizeof(T),count*sizeof(T));
     if (ptr_) {
-      check(release(ptr_), "release GPU buffer");
+      check(releaseBuffer(ptr_,capacity_*sizeof(T)), "release GPU buffer");
       ptr_ = nullptr;
       capacity_ = 0;
     }
-    void* raw = nullptr;
-    check(allocate(&raw,count*sizeof(T)), "allocate GPU buffer");
-    ptr_ = static_cast<T*>(raw);
+    ptr_ = static_cast<T*>(allocateBuffer(count*sizeof(T)));
     capacity_ = count;
   }
   void upload(const T* host,std::size_t count) {
