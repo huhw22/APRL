@@ -22,6 +22,10 @@ struct GatherChord {
 struct GatherFields {
   double electric[3], magnetic[3];
 };
+struct ResidualReduction {
+  double dt, lightSpeed;
+  double local[4];
+};
 struct GatherBox {
   int first[3], last[3]; // inclusive, fully inside all native components
 };
@@ -30,6 +34,16 @@ struct TrialSeed {
   double x[3],u[3],externalE[3],externalB[3],charge,mass;
 };
 struct TrialState { double x[3],u[3]; };
+struct TrialDomain {
+  double lower[3],upper[3],origin[3],spacing[3];
+  int cells[3];
+};
+struct TrialBounds {
+  GatherBox gather,deposit;
+  unsigned boundaryCount;
+  int rejected;
+};
+struct BoundaryOrbit { std::size_t row; TrialState end; };
 
 // Gather fields are retained between the post-trial residual calculation and
 // the next trial push. Each coupling owns its own candidate and immutable
@@ -44,13 +58,18 @@ public:
   bool begin(const std::vector<TrialSeed>& seeds);
   bool advance(double time,double dt,unsigned steps,double lightSpeed,std::size_t count,
                const conservative_orbit::TrialDipole& dipole,
-               const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume);
+               const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume,
+               bool keepOnDevice=false);
+  bool certifyInterior(const TrialDomain&,TrialBounds&,std::vector<BoundaryOrbit>&);
+  void downloadStates(std::vector<TrialState>&) const;
+  void downloadRows(std::size_t first,std::size_t count,TrialState* result) const;
   ResidentOrbits resident() const;
+  void downloadFields(GatherFields* fields,std::size_t count,bool previous) const;
   struct Storage;
 private:
   std::unique_ptr<Storage> storage_;
   friend bool gatherBinomialXZ(const EBFieldGrid&,const YeeComponent*,const GatherBox&,
-      const GatherChord*,GatherFields*,std::size_t,TrialOrbits*,const double*);
+      const GatherChord*,GatherFields*,std::size_t,TrialOrbits*,const double*,ResidualReduction*);
 };
 
 // The caller supplies only unclipped chords with at most one crossed plane
@@ -61,6 +80,6 @@ private:
 bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric,
                       const GatherBox& box, const GatherChord* chords,
                       GatherFields* result, std::size_t count,TrialOrbits* cache=nullptr,
-                      const double* residentOrigin=nullptr);
+                      const double* residentOrigin=nullptr,ResidualReduction* reduction=nullptr);
 }}
 #endif

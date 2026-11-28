@@ -15,6 +15,12 @@ foreach(target aprl_boris_work_checks aprl_energy_plane_checks)
 endforeach()
 add_test(NAME boris_work_audit COMMAND aprl_boris_work_checks)
 set_tests_properties(boris_work_audit PROPERTIES LABELS "required;energy_audit")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(aprl_residual_extended_checks residual_extended_checks.cpp)
+  add_test(NAME required.source.extended-residual COMMAND aprl_residual_extended_checks)
+  set_tests_properties(required.source.extended-residual PROPERTIES
+    LABELS "required;energy_audit" SKIP_RETURN_CODE 77)
+endif()
 # MPI energy-plane modules are run explicitly by the bounded cluster campaign.
 
 option(APRL_ENABLE_PHYSICS_ANALYSIS
@@ -919,6 +925,10 @@ endif()
 add_dependencies(verify_required aprl_threaded_fields aprl_mpi_overlap_checks)
 add_dependencies(verify_required aprl_algorithm_policy_checks aprl_boris_work_checks)
 add_dependencies(verify_required_no_mpi aprl_algorithm_policy_checks aprl_boris_work_checks)
+if(TARGET aprl_residual_extended_checks)
+  add_dependencies(verify_required aprl_residual_extended_checks)
+  add_dependencies(verify_required_no_mpi aprl_residual_extended_checks)
+endif()
 add_dependencies(verify_required aprl_detector_sampling_checks aprl_finite_radiation_screen_checks)
 add_dependencies(verify_required_no_mpi aprl_finite_radiation_screen_checks)
 if(TARGET aprl_duration_close_delay)

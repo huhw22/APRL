@@ -5,6 +5,7 @@
 #include "particle_momentum_probe.h"
 #include "particle_force_probe.h"
 #ifdef APRL_HAS_GPU
+#include <cfenv>
 #include "gpu_gather.h"
 #include "gpu_runtime.h"
 #endif
@@ -32,8 +33,17 @@ struct ConservativeSourceCoupling::Impl {
  std::vector<gpu::GatherFields> gatherResults;
  std::vector<unsigned char> onDevice;
  bool predictorValid=false,startsReady=false;
- bool residentTrialReady=false;
- unsigned long long residentGatherChords=0;
+ bool residentTrialReady=false,initialFieldsDeferred=false;
+ bool ordinaryTrial=false,ordinaryResidualDone=false;
+ bool endpointReplay=false;
+ unsigned long long endpointReplayRows=0;
+ unsigned long long ordinaryStepPushes=0,ordinaryTotalPushes=0;
+ unsigned long long checkedBoundaryRows=0,limitedDepositRows=0;
+ std::vector<gpu::BoundaryOrbit> boundaryRows;
+ gpu::GatherBox ordinaryBox{};
+ std::vector<gpu::TrialState> ordinaryStates;
+ void materializeOrdinary(bool previous);
+ unsigned long long residentGatherChords=0,reducedResidualRows=0;
  gpu::TrialOrbits trialOrbits;
  conservative_orbit::TrialDipole trialDipole;
  std::vector<gpu::TrialSeed> seeds;
@@ -46,8 +56,8 @@ struct ConservativeSourceCoupling::Impl {
  unsigned long long completedDevicePushes=0,previousPartitionSegments=0;
  bool matchesTrial(std::size_t i,const RelativisticParticleSI& p,
       const SIFieldSourceSet&,const BoostFrameTransform&,double time,double dt,unsigned steps) const;
- void gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt);
- bool gatherHostChords(const std::vector<RelativisticParticleSI>* initial,double dt);
+ void gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt,bool deviceFirst=false);
+ bool gatherHostChords(const std::vector<RelativisticParticleSI>* initial,double dt,bool deviceFirst);
  bool gatherResidentChords();
 #endif
  // Two layers cover exact nonzero F3 support. Retain one more native layer
@@ -107,6 +117,8 @@ void ConservativeSourceCoupling::begin(EBFieldGrid& f,const Vec& origin,const st
  s.predictorValid=false;
  s.trialReady.clear();
  s.startsReady=false;
+ s.ordinaryTrial=false;s.ordinaryResidualDone=false;s.ordinaryStepPushes=0;
+ s.initialFieldsDeferred=false;
 #endif
 }
 longitudinal_shape::Current* ConservativeSourceCoupling::longitudinalCurrent(){return impl_->shapedCurrent.get();}
@@ -120,9 +132,29 @@ void ConservativeSourceCoupling::completeCurrent(){if(impl_->shapedCurrent)impl_
 void ConservativeSourceCoupling::beginTrial(){if(impl_->shapedCurrent)impl_->shapedCurrent->clear();for(auto& q:impl_->slots)q.seen=false;
 #ifdef APRL_HAS_GPU
  impl_->residentTrialReady=false;
+ impl_->ordinaryTrial=false;
 #endif
 }
-void ConservativeSourceCoupling::setReplay(bool enabled){impl_->replay=enabled;if(enabled&&impl_->shapedCurrent)impl_->shapedCurrent->clear();}
+void ConservativeSourceCoupling::setReplay(bool enabled,bool endpointsOnly){
+#ifdef APRL_HAS_GPU
+ auto& s=*impl_;
+ s.endpointReplay=false;
+ if (enabled && s.ordinaryTrial) {
+   if (endpointsOnly && s.trialSteps==1 && !s.exitAudit.is_open() &&
+       !ParticleForceProbe::enabled() && !ParticleMomentumProbe::selected(s.trialTime)) {
+     // With no substep observers or ledger, the committed physics needs
+     // only position and momentum. The existing boundary/depositor still
+     // consumes these actual endpoints in original particle order.
+     s.trialOrbits.downloadStates(s.ordinaryStates);
+     s.ordinaryTrial=s.ordinaryResidualDone=false;
+     s.endpointReplay=true;
+     s.endpointReplayRows+=s.slots.size();
+   } else s.materializeOrdinary(s.ordinaryResidualDone);
+ }
+#else
+ (void)endpointsOnly;
+#endif
+ impl_->replay=enabled;if(enabled&&impl_->shapedCurrent)impl_->shapedCurrent->clear();}
 void ConservativeSourceCoupling::exchangeCandidate(){
  auto& s=*impl_;
  s.newHalo.exchange(*s.fields,s.comm,false,s.wide()?s.depth():1);
@@ -175,6 +207,7 @@ void ConservativeSourceCoupling::prepareDeviceStarts(const std::vector<Relativis
       catch (const std::overflow_error&) { continue; }
     }
     auto& seed=s.seeds[entry->second];
+    s.slots[entry->second].first=p;
     for (int d=0;d<3;++d) {
       seed.x[d]=p.position[d]; seed.u[d]=p.properVelocity[d];
       seed.externalE[d]=e[d]; seed.externalB[d]=b[d];
@@ -190,6 +223,22 @@ void ConservativeSourceCoupling::prepareTrialOrbits() {
   auto& s=*impl_;
   s.residentTrialReady=false;
   s.trialReady.clear();
+  if ((s.ordinaryResidualDone || s.initialFieldsDeferred) && !s.replay) {
+    // A previously accepted iteration left its next force on the device.
+    // The physical boundary path needs those exact values when it takes over.
+    s.gatherResults.resize(s.slots.size());
+    s.trialOrbits.downloadFields(s.gatherResults.data(),s.slots.size(),false);
+    for (std::size_t i=0;i<s.slots.size();++i) {
+      auto& q=s.slots[s.gatherSlots[i]];
+      if (s.ordinaryResidualDone) q.initialized=q.nextReady=true;
+      for (int d=0;d<3;++d) {
+        q.nextE[d]=s.gatherResults[i].electric[d];
+        q.nextB[d]=s.gatherResults[i].magnetic[d];
+      }
+    }
+    s.ordinaryResidualDone=false;
+    s.initialFieldsDeferred=false;
+  }
   if (!s.startsReady || s.onDevice.empty() || s.replay) return;
   s.trialReady.assign(s.slots.size(),0);
   s.trialRows.assign(s.slots.size(),std::numeric_limits<std::size_t>::max());
@@ -213,6 +262,107 @@ void ConservativeSourceCoupling::prepareTrialOrbits() {
       }
     });
   s.residentTrialReady=s.trialOrbits.resident().count!=0;
+}
+
+bool ConservativeSourceCoupling::tryInteriorTrial(const Vec& lower,const Vec& upper,
+    const std::function<void(std::size_t,const RelativisticParticleSI&)>& boundary) {
+  auto& s=*impl_;
+  const auto count=s.slots.size();
+  if (!s.startsReady || s.replay || !s.shapedCurrent || s.gatherSlots.size()!=count) return false;
+  const auto& g=s.fields->geometry();
+  const std::size_t cells[3]={g.nx,g.ny,g.nz};
+  gpu::TrialDomain domain{};
+  for (int d=0;d<3;++d) {
+    if (cells[d]>=std::numeric_limits<int>::max() || !(lower[d]<upper[d])) return false;
+    domain.lower[d]=lower[d]; domain.upper[d]=upper[d];
+    domain.cells[d]=static_cast<int>(cells[d]); domain.origin[d]=s.origin[d];
+  }
+  domain.spacing[0]=g.dx; domain.spacing[1]=g.dy; domain.spacing[2]=g.dz;
+  if (!s.trialOrbits.advance(s.trialTime,s.trialDt,s.trialSteps,SI::c,count,s.trialDipole,{},true)) return false;
+  gpu::TrialBounds bounds;
+  if (!s.trialOrbits.certifyInterior(domain,bounds,s.boundaryRows) || (!boundary && !s.boundaryRows.empty())) return false;
+  const auto deposit=[&](std::size_t first,std::size_t n) {
+    return !n || s.shapedCurrent->depositResidentBatch(s.trialOrbits.resident(),s.origin,
+                                                        bounds.deposit.first,bounds.deposit.last,first,n);
+  };
+  std::size_t first=0;
+  // After the first boundary event the current already contains a prefix
+  // of this batch. A tight device budget can switch only the uncommitted
+  // span to the native depositor. Never restart the complete batch.
+  const auto depositSpan=[&](std::size_t n) {
+    if (deposit(first,n)) return true;
+    if (!first) return false;
+    const auto tile=std::max<std::size_t>(1,65536/s.trialSteps);
+    for (std::size_t offset=0;offset<n;offset+=tile) {
+      const std::size_t take=std::min(tile,n-offset);
+      s.ordinaryStates.resize(take*s.trialSteps);
+      s.trialOrbits.downloadRows(first+offset,take,s.ordinaryStates.data());
+      for (std::size_t j=0;j<take;++j) {
+        const auto& p=s.slots[first+offset+j].first;
+        const auto& last=s.ordinaryStates[(j+1)*s.trialSteps-1];
+        Vec end(0.);
+        for (int d=0;d<3;++d) end[d]=last.x[d];
+        s.shapedCurrent->deposit(s.origin,p.position,end,p.charge);
+      }
+    }
+    s.limitedDepositRows+=n;
+    return true;
+  };
+  for (const auto& event:s.boundaryRows) {
+    if (!depositSpan(event.row-first)) return false;
+    auto p=s.slots[event.row].first;
+    for (int d=0;d<3;++d) {
+      p.position[d]=event.end.x[d];p.properVelocity[d]=event.end.u[d];
+    }
+    boundary(event.row,p);
+    first=event.row+1;
+  }
+  if (!depositSpan(count-first)) return false;
+  s.checkedBoundaryRows+=s.boundaryRows.size();
+  s.ordinaryBox=bounds.gather;
+  s.ordinaryTrial=true;
+  s.ordinaryResidualDone=false;
+  s.ordinaryStepPushes+=count;
+  return true;
+}
+
+void ConservativeSourceCoupling::Impl::materializeOrdinary(bool previous) {
+  const auto count=slots.size();
+  gatherResults.resize(count);
+  trialOrbits.downloadFields(gatherResults.data(),count,previous);
+  trialOrbits.downloadStates(ordinaryStates);
+  // The replay requires the original extended-precision work ledger in
+  // substep order. Read a converged ordinary orbit once per field step.
+  const double h=trialDt/trialSteps;
+#ifdef APRL_HAS_OPENMP
+#pragma omp parallel for schedule(static) num_threads(computeThreadCount()) if(count>=128)
+#endif
+  for (std::size_t i=0;i<count;++i) {
+    auto& q=slots[i];
+    q.dt=trialDt;q.time=trialTime;q.seen=q.initialized=true;
+    for (int d=0;d<3;++d) {
+      q.usedE[d]=gatherResults[i].electric[d];q.usedB[d]=gatherResults[i].magnetic[d];
+    }
+    q.states.resize(trialSteps+1);q.works.resize(trialSteps);q.states[0]=q.first;
+    for (unsigned n=0;n<trialSteps;++n) {
+      const auto& before=q.states[n];
+      auto& after=q.states[n+1];after=before;
+      const auto& end=ordinaryStates[i*trialSteps+n];
+      const bool inside=trialDipole.active && trialDipole.inField(before.position[2],before.properVelocity[2],
+          conservative_orbit::gamma(before.properVelocity),h,SI::c,trialTime+(n+.5)*h);
+      Vec ee(0.);
+      for (int d=0;d<3;++d) {
+        after.position[d]=end.x[d];after.properVelocity[d]=end.u[d];
+        ee[d]=trialDipole.active ? (inside?trialDipole.e[d]:0.) : seeds[i].externalE[d];
+      }
+      BorisWork w;
+      w.gridWork=chargeWork(q.first.charge,q.usedE,before.position,after.position);
+      w.prescribedWork=chargeWork(q.first.charge,ee,before.position,after.position);
+      q.works[n]=w;
+    }
+    q.last=q.states.back();q.guess=q.last.position;
+  }
+  ordinaryTrial=false;ordinaryResidualDone=false;
 }
 
 bool ConservativeSourceCoupling::Impl::matchesTrial(std::size_t i,
@@ -243,13 +393,13 @@ bool ConservativeSourceCoupling::depositDeviceTrial(std::size_t i,const Relativi
 }
 
 unsigned long long ConservativeSourceCoupling::deviceTrialPushes() const {
-  unsigned long long total=0;
+  unsigned long long total=impl_->ordinaryStepPushes;
   for (const auto& slot:impl_->slots) total+=slot.devicePushes;
   return total;
 }
 
-void ConservativeSourceCoupling::prepareInitialGather(const std::vector<RelativisticParticleSI>& initial,double dt) {
- impl_->gatherInterior(&initial,dt);
+void ConservativeSourceCoupling::prepareInitialGather(const std::vector<RelativisticParticleSI>& initial,double dt,bool deviceFirst) {
+ impl_->gatherInterior(&initial,dt,deviceFirst);
 }
 #endif
 void ConservativeSourceCoupling::swapElectric(){auto& s=*impl_;using std::swap;swap(s.fields->ex(),s.old[0]);swap(s.fields->ey(),s.old[1]);swap(s.fields->ez(),s.old[2]);}
@@ -266,6 +416,21 @@ static Vec predictedPosition(const RelativisticParticleSI& p,Double dt) {
  return end;
 }
 void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt,unsigned steps,Double* prescribed,BorisWork* work,ParticleSubstepObserver* observer){auto& s=*impl_;auto& q=s.slot(p);
+#ifdef APRL_HAS_GPU
+ if(s.endpointReplay) {
+   if (work || prescribed || observer || steps!=1 || s.trialTime!=time || s.trialDt!=dt ||
+       s.trialSources!=&sources || s.trialFrame!=&frame || q.first.id!=p.id ||
+       q.first.mass!=p.mass || q.first.charge!=p.charge || p.frozen)
+     throw std::logic_error("Inconsistent endpoint-only committed orbit");
+   for (int d=0;d<3;++d)
+     if (q.first.position[d]!=p.position[d] || q.first.properVelocity[d]!=p.properVelocity[d])
+       throw std::logic_error("Release state changed during endpoint replay");
+   const auto& end=s.ordinaryStates.at(static_cast<std::size_t>(&q-s.slots.data()));
+   for (int d=0;d<3;++d) {p.position[d]=end.x[d];p.properVelocity[d]=end.u[d];}
+   q.last=p;q.replayed=true;
+   return;
+ }
+#endif
  if(s.replay){if(!q.seen||q.time!=time||q.dt!=dt||q.states.size()!=steps+1)throw std::logic_error("Missing converged particle replay");for(unsigned a=0;a<3;++a)if(q.first.position[a]!=p.position[a]||q.first.properVelocity[a]!=p.properVelocity[a])throw std::logic_error("Release state changed during coupled replay");}
  else {
   if(!q.initialized){
@@ -394,7 +559,7 @@ bool ConservativeSourceCoupling::Impl::gatherResidentChords() {
   return true;
 }
 
-bool ConservativeSourceCoupling::Impl::gatherHostChords(const std::vector<RelativisticParticleSI>* initial,double dt) {
+bool ConservativeSourceCoupling::Impl::gatherHostChords(const std::vector<RelativisticParticleSI>* initial,double dt,bool deviceFirst) {
   const auto& g=fields->geometry();
   const double spacing[3]={g.dx,g.dy,g.dz};
   const std::size_t cells[3]={g.nx,g.ny,g.nz};
@@ -449,22 +614,26 @@ bool ConservativeSourceCoupling::Impl::gatherHostChords(const std::vector<Relati
     gatherSlots.push_back(indexInSlots);
   }
   if (gatherChords.size()<128) return false;
-  gatherResults.resize(gatherChords.size());
-  return gpu::gatherBinomialXZ(*fields,old.data(),box,gatherChords.data(),
-                               gatherResults.data(),gatherChords.size(),&trialOrbits);
+  const bool defer=initial && deviceFirst && startsReady && gatherSlots.size()==slots.size();
+  if (!defer) gatherResults.resize(gatherChords.size());
+  if (!gpu::gatherBinomialXZ(*fields,old.data(),box,gatherChords.data(),
+                             defer?nullptr:gatherResults.data(),gatherChords.size(),&trialOrbits)) return false;
+  initialFieldsDeferred=defer;
+  return true;
 }
 
-void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt) {
+void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt,bool deviceFirst) {
   predictorValid=false;
+  initialFieldsDeferred=false;
   onDevice.clear();
   const bool candidate=residentTrialReady && !initial;
   residentTrialReady=false;
   if (oneWay || !transverseXBinomial3 || slots.size()<128 || !gpu::enabled()) return;
-  if (!(candidate && gatherResidentChords()) && !gatherHostChords(initial,dt)) return;
+  if (!(candidate && gatherResidentChords()) && !gatherHostChords(initial,dt,deviceFirst)) return;
   onDevice.assign(slots.size(),0);
   for (std::size_t n=0;n<gatherSlots.size();++n) {
     auto& slot=slots[gatherSlots[n]];
-    for (int d=0;d<3;++d) {
+    if (!initialFieldsDeferred) for (int d=0;d<3;++d) {
       slot.nextE[d]=gatherResults[n].electric[d];
       slot.nextB[d]=gatherResults[n].magnetic[d];
     }
@@ -480,6 +649,21 @@ std::array<Double,4> ConservativeSourceCoupling::localResidual() {
   auto& s = *impl_;
   Double force = 0., defect = 0., scale = 0., calls = 0.;
 #ifdef APRL_HAS_GPU
+  if (s.ordinaryTrial) {
+    // The native CPU expressions use binary80 for each work operation,
+    // followed by a binary64 conversion after each ordered accumulation.
+    gpu::ResidualReduction reduction={s.trialDt,SI::c,{}};
+    const auto count=s.slots.size();
+    if (std::numeric_limits<long double>::digits==64 &&
+        std::numeric_limits<long double>::max_exponent>=4096 && std::fegetround()==FE_TONEAREST &&
+        gpu::gatherBinomialXZ(*s.fields,s.old.data(),s.ordinaryBox,nullptr,nullptr,count,
+                              &s.trialOrbits,&s.origin[0],&reduction)) {
+      s.ordinaryResidualDone=true;
+      s.residentGatherChords+=count; s.reducedResidualRows+=count;
+      return {{reduction.local[0],reduction.local[1],reduction.local[2],reduction.local[3]}};
+    }
+    s.materializeOrdinary(false);
+  }
   s.gatherInterior(nullptr,0.);
 #endif
   const auto gather = [&](std::size_t i) {
@@ -571,13 +755,23 @@ std::array<long double,8> ConservativeSourceCoupling::finalizeConstraints(){auto
 void ConservativeSourceCoupling::finish(std::size_t step,unsigned iterations,Double force,Double work){auto& s=*impl_;
 #ifdef APRL_HAS_GPU
  s.completedDevicePushes+=deviceTrialPushes();
+ s.ordinaryTotalPushes+=s.ordinaryStepPushes;
 #endif
- s.completedStep=step;unsigned long long tries=0,commits=0;for(const auto& q:s.slots){tries+=q.pushes;commits+=q.replayed?1:0;}s.log<<step<<','<<iterations<<','<<force<<','<<work<<','<<tries<<','<<commits<<'\n';if(!s.log)throw std::runtime_error("Cannot write source coupling step");}
+ s.completedStep=step;unsigned long long tries=0,commits=0;
+#ifdef APRL_HAS_GPU
+ tries+=s.ordinaryStepPushes;
+#endif
+ for(const auto& q:s.slots){tries+=q.pushes;commits+=q.replayed?1:0;}s.log<<step<<','<<iterations<<','<<force<<','<<work<<','<<tries<<','<<commits<<'\n';if(!s.log)throw std::runtime_error("Cannot write source coupling step");}
 void ConservativeSourceCoupling::close(std::size_t step){auto& s=*impl_;
 #ifdef APRL_HAS_GPU
  if(gpu::enabled())
    std::cout<<"GPU resident current subsegments on rank "<<s.rank<<": "<<(s.previousPartitionSegments+(s.shapedCurrent?s.shapedCurrent->residentSegments():0))<<'\n';
  if(gpu::enabled()) std::cout<<"GPU conservative trial pushes on rank "<<s.rank<<": "<<s.completedDevicePushes<<'\n';
+ if(gpu::enabled()) std::cout<<"GPU certified interior trial particles on rank "<<s.rank<<": "<<s.ordinaryTotalPushes-s.checkedBoundaryRows<<'\n'
+   <<"GPU trial rows sent to physical boundary checks on rank "<<s.rank<<": "<<s.checkedBoundaryRows<<'\n'
+   <<"GPU trial rows read for limited deposit scratch on rank "<<s.rank<<": "<<s.limitedDepositRows<<'\n'
+   <<"GPU endpoint-only committed particles on rank "<<s.rank<<": "<<s.endpointReplayRows<<'\n';
+ if(gpu::enabled()) std::cout<<"GPU reduced residual particles on rank "<<s.rank<<": "<<s.reducedResidualRows<<'\n';
  if(gpu::enabled()) std::cout<<"GPU resident residual chords on rank "<<s.rank<<": "<<s.residentGatherChords<<'\n';
 #endif
  s.log.flush();if(!s.log)throw std::runtime_error("Cannot flush source coupling log");s.log.close();std::ofstream f(s.path+".complete");f<<"1 "<<step<<'\n';if(!f)throw std::runtime_error("Cannot complete source coupling log");if(s.exitAudit.is_open()){s.exitAudit.flush();if(!s.exitAudit)throw std::runtime_error("Cannot flush source exit audit");s.exitAudit.close();std::ofstream mark(s.auditPath+".complete");mark<<"1 "<<step<<'\n';if(!mark)throw std::runtime_error("Cannot complete source exit audit");}

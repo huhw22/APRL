@@ -4958,6 +4958,25 @@ namespace aprl
     };
     const bool plainTrial = !config_.energyLedger.enabled && !detectors_ &&
       !radiationScreen_ && !particleWorkGeometry_;
+#ifdef APRL_HAS_GPU
+    if (sourceCoupling_) {
+      // A restored fixed-point iteration discards its trial particle vector.
+      // Full local trial orbits can stay on the device. Physical boundary
+      // candidates still enter the original clipped-deposition/carrier path,
+      // in the same particle order between adjacent on-device deposits.
+      if (plainTrial && classifyInterior && size_==1 &&
+          sourceCoupling_->tryInteriorTrial(interiorLower,interiorUpper,
+              [&](std::size_t row,const RelativisticParticleSI& p) {
+                processActiveSegment(p,particles_[row].position,0.,true,nullptr,0.,false,nullptr);
+              })) {
+        if (localAutomaticLongitudinalExit)
+          throw std::runtime_error("An active particle or retirement-current carrier entered a longitudinal CPML in automatic observation-bounded mode.");
+        performanceSeconds_[ParticleDepositStage]+=performanceNow()-depositionStart;
+        return;
+      }
+      sourceCoupling_->prepareTrialOrbits();
+    }
+#endif
     const auto prepareParticle = [&](std::size_t index,
                                      ParticleWorkspace::Prepared& result)
       {

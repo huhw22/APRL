@@ -49,9 +49,8 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
 #ifdef APRL_HAS_GPU
    if (!n) {
      coupling.prepareDeviceStarts(particles_,sources_,frame_,timeBoxSI_,fields_->geometry().dt,particleSubsteps_);
-     coupling.prepareInitialGather(particles_,fields_->geometry().dt);
+     coupling.prepareInitialGather(particles_,fields_->geometry().dt,size_==1);
    }
-   coupling.prepareTrialOrbits();
 #endif
    pushDepositAndMigrate();coupling.completeCurrent();
    if(config_.mesh.movingWindow.referenceSurfaceCurrent){applyMovingTransverseReferenceCurrent();finishMovingTransverseReferenceCurrent();}
@@ -69,7 +68,9 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
  // Remove the trial current, retain the zero-current wave by swapping it into
  // the old-E buffer, and replay the converged substeps against the real old E.
  coupling.applyCurrentSource(1.);fields_->clearCurrent();restore();movingWindow_->particleHalo->clear(*fields_);coupling.swapElectric();movingWindow_->particleHalo->exchangeAndInstall(*fields_);
- coupling.setReplay(true);pushDepositAndMigrate();coupling.completeCurrent();coupling.setReplay(false);coupling.finish(step_+1,iterations,force,work);
+ const bool endpointsOnly=!config_.energyLedger.enabled && !config_.trajectory.enabled &&
+    !detectors_ && !radiationScreen_ && !particleWorkGeometry_;
+ coupling.setReplay(true,endpointsOnly);pushDepositAndMigrate();coupling.completeCurrent();coupling.setReplay(false);coupling.finish(step_+1,iterations,force,work);
 }
 void Simulation::commitConservativeElectric() {
  sourceCoupling_->swapElectric();movingWindow_->fields->undoPreviewElectricBoundary(*fields_);

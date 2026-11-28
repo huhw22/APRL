@@ -102,15 +102,18 @@ class Current {
  gpu::DepositGeometry depositGeometry_{};
  unsigned long long residentSegments_=0;
  std::size_t queuedSegments() const { return references_.empty()?pending_.size():references_.size(); }
- void flushDevice() {
-  const std::size_t count=queuedSegments();
-  if (!count) return;
-  gpu::DepositComponent current[3];
+ void deviceComponents(gpu::DepositComponent (&current)[3]) {
   for(unsigned a=0;a<3;++a){
    auto& v=component(a);
    current[a]={v.data(),lower_[a].data(),upper_[a].data(),
       static_cast<int>(v.nx()),static_cast<int>(v.ny()),static_cast<int>(v.nz())};
   }
+ }
+ void flushDevice() {
+  const std::size_t count=queuedSegments();
+  if (!count) return;
+  gpu::DepositComponent current[3];
+  deviceComponents(current);
   gpu::ResidentDeposit resident={residentOrbits_,depositGeometry_,hostChords_.data(),references_.data()};
   residentSegments_+=gpu::depositBinomialXZ(pending_.data(),count,current,
       static_cast<int>(f_.geometry().nx),static_cast<int>(f_.geometry().ny),
@@ -223,6 +226,27 @@ public:
  }
 #ifdef APRL_HAS_GPU
  unsigned long long residentSegments() const { return residentSegments_; }
+
+ bool depositResidentBatch(const gpu::ResidentOrbits& orbits,const FieldVector<Double>& origin,
+                           const int (&low)[3],const int (&high)[3],
+                           std::size_t first,std::size_t count) {
+  if (!batchOnDevice_ || !count) return false;
+  const auto& g=f_.geometry();
+  const std::size_t cells[3]={g.nx,g.ny,g.nz};
+  gpu::DepositGeometry geometry={{origin[0],origin[1],origin[2]},{g.dx,g.dy,g.dz},
+                                  g.dx*g.dy*g.dz*g.dt};
+  for (unsigned d=0;d<3;++d)
+    if (low[d]<0 || high[d]<low[d] || static_cast<std::size_t>(high[d])>=cells[d]) return false;
+  // Earlier exceptional particles have to reach every shared face first.
+  flushDevice();
+  gpu::DepositComponent current[3];
+  deviceComponents(current);
+  std::size_t segments=0;
+  if (!gpu::depositOrbitBatch(orbits,first,count,geometry,low,high,current,
+                              static_cast<int>(g.nx),static_cast<int>(g.ny),segments)) return false;
+  residentSegments_+=segments;
+  return true;
+ }
 
  bool depositResident(const gpu::ResidentOrbits& orbits,std::size_t row,
                       const FieldVector<Double>& origin,const FieldVector<Double>& begin,

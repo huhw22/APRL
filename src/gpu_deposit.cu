@@ -60,10 +60,9 @@ struct Emit {
 
 // Interior chords cross at most one plane per axis. The host and device use
 // identical normalizations, cut order, and scale as longitudinal_shape::orbitCuts.
-APRL_SHAPE_HOST_DEVICE DepositSegment fromEndpoints(const double* begin,const double* end,double charge,
-                                                     DepositGeometry geometry,unsigned ordinal) {
-  DepositSegment segment{};
-  double cuts[5]={0.,1.};
+APRL_SHAPE_HOST_DEVICE unsigned splitChord(const double* begin,const double* end,double charge,
+    DepositGeometry geometry,DepositSegment& segment,double (&cuts)[5]) {
+  cuts[0]=0.; cuts[1]=1.;
   unsigned ncuts=2;
   for (int d=0;d<3;++d) {
     const double distance=end[d]-begin[d];
@@ -79,6 +78,11 @@ APRL_SHAPE_HOST_DEVICE DepositSegment fromEndpoints(const double* begin,const do
       cuts[n]=cut;
     }
   }
+  return ncuts-1;
+}
+
+APRL_SHAPE_HOST_DEVICE DepositSegment interval(DepositSegment segment,const double (&cuts)[5],
+                                                unsigned ordinal) {
   segment.first=cuts[ordinal]; segment.last=cuts[ordinal+1];
   if (segment.last<=segment.first) {
     // Multiple planes intersected at the same fraction. Native deposition
@@ -86,6 +90,63 @@ APRL_SHAPE_HOST_DEVICE DepositSegment fromEndpoints(const double* begin,const do
     for (int d=0;d<3;++d) segment.scale[d]=0.;
   }
   return segment;
+}
+
+APRL_SHAPE_HOST_DEVICE DepositSegment fromEndpoints(const double* begin,const double* end,double charge,
+                                                     DepositGeometry geometry,unsigned ordinal) {
+  DepositSegment segment{};
+  double cuts[5];
+  splitChord(begin,end,charge,geometry,segment,cuts);
+  return interval(segment,cuts,ordinal);
+}
+
+constexpr unsigned orbitBlock=128;
+
+// Keep each particle's subsegments consecutive, even for simultaneous plane
+// crossings. Only the per-block segment counts are needed by the host tiler.
+__global__ void indexOrbitSegments(ResidentOrbits orbits,DepositGeometry geometry,std::size_t first,
+                                   unsigned rows,unsigned* offsets,unsigned* blockSizes) {
+  __shared__ unsigned counts[orbitBlock];
+  const unsigned lane=threadIdx.x;
+  const unsigned i=blockIdx.x*orbitBlock+lane;
+  unsigned n=0;
+  if (i<rows) {
+    const auto row=first+i;
+    const auto& seed=orbits.seeds[orbits.chords[row].slot];
+    const auto& end=orbits.states[(row+1)*orbits.steps-1];
+    DepositSegment segment{};
+    double cuts[5];
+    n=splitChord(seed.x,end.x,seed.charge,geometry,segment,cuts);
+  }
+  counts[lane]=n;
+  __syncthreads();
+  if (!lane) {
+    unsigned sum=0;
+    for (unsigned k=0;k<orbitBlock;++k) {
+      const unsigned next=sum+counts[k];
+      counts[k]=sum;
+      sum=next;
+    }
+    blockSizes[blockIdx.x]=sum;
+  }
+  __syncthreads();
+  if (i<rows) offsets[i]=counts[lane];
+}
+
+__global__ void packOrbitSegments(ResidentOrbits orbits,DepositGeometry geometry,std::size_t first,
+    unsigned rows,unsigned firstBlock,unsigned startSegment,const unsigned* offsets,
+    const unsigned* blockOffsets,DepositSegment* segments) {
+  const unsigned block=firstBlock+blockIdx.x;
+  const unsigned i=block*orbitBlock+threadIdx.x;
+  if (i>=rows) return;
+  const auto row=first+i;
+  const auto& seed=orbits.seeds[orbits.chords[row].slot];
+  const auto& end=orbits.states[(row+1)*orbits.steps-1];
+  DepositSegment segment{};
+  double cuts[5];
+  const auto count=splitChord(seed.x,end.x,seed.charge,geometry,segment,cuts);
+  const auto start=blockOffsets[block]-startSegment+offsets[i];
+  for (unsigned n=0;n<count;++n) segments[start+n]=interval(segment,cuts,n);
 }
 
 __global__ void restoreResidentSegments(ResidentOrbits orbits,DepositGeometry geometry,
@@ -156,7 +217,7 @@ __global__ void foldDense(const double* terms,unsigned count,double* current) {
 
 struct Storage {
   Buffer<DepositSegment> segments, external;
-  Buffer<unsigned> references;
+  Buffer<unsigned> references, orbitOffsets, blockOffsets;
   std::vector<unsigned> hostReferences;
   Buffer<unsigned> keys, sortedKeys;
   Buffer<double> terms, sortedTerms, devicePatch;
@@ -293,6 +354,68 @@ void rebuildOnHost(const DepositSegment* segments,const ResidentDeposit& r,
   }
 }
 
+bool makePatch(DepositGrid& grid,int nx,int ny,const int (&minCell)[3],const int (&maxCell)[3],
+               const DepositComponent (&current)[3],unsigned depth,bool lower,bool upper) {
+  grid={}; grid.nx=nx; grid.ny=ny;
+  // Split widely separated particle clouds before allocating their bounding box.
+  constexpr unsigned maximumPatch=4*1024*1024;
+  for (int a=0;a<3;++a) {
+    const auto& c=current[a];
+    Patch& p=grid.components[a];
+    p.x=std::max(0,minCell[0]-1);
+    p.y=std::max(0,minCell[1]);
+    p.z=std::max(lower?-static_cast<int>(depth):0,minCell[2]-1);
+    p.width=std::max(0,std::min(c.nx,maxCell[0]+(a==0?2:3))-p.x);
+    p.height=std::max(0,std::min(c.ny,maxCell[1]+(a==1?1:2))-p.y);
+    p.planes=std::max(0,std::min(c.nz+(upper?static_cast<int>(depth):0),
+                                  maxCell[2]+(a==2?2:3))-p.z);
+    const std::size_t plane=static_cast<std::size_t>(p.width)*p.height;
+    if (p.planes && plane>(maximumPatch-grid.discard)/static_cast<unsigned>(p.planes)) {
+      return false;
+    }
+    p.offset=grid.discard;
+    grid.discard+=static_cast<unsigned>(plane)*p.planes;
+  }
+  return true;
+}
+
+void foldSegments(Storage& s,const DepositGrid& grid,unsigned count,unsigned denseTile,unsigned bits,
+                  std::size_t sortBytes) {
+  const unsigned pairs=count*facesPerSegment;
+  constexpr unsigned threads=128;
+  if (denseTile) {
+    for (unsigned first=0;first<count;first+=denseTile) {
+      const unsigned n=std::min(denseTile,count-first);
+      const unsigned terms=grid.discard*n;
+      clearDense<<<std::min(2048u,(terms+threads-1)/threads),threads>>>(s.terms.data(),terms);
+      checkLaunch("initialize dense shaped current terms");
+      emitContributions<true><<<(n+threads-1)/threads,threads>>>(
+          grid,s.segments.data()+first,n,nullptr,s.terms.data());
+      checkLaunch("emit dense shaped current contributions");
+      foldDense<<<grid.discard,foldThreads>>>(s.terms.data(),n,s.devicePatch.data());
+      checkLaunch("sum dense shaped current contributions");
+    }
+  } else {
+    emitContributions<false><<<(count+threads-1)/threads,threads>>>(
+        grid,s.segments.data(),count,s.keys.data(),s.terms.data());
+    checkLaunch("emit shaped current contributions");
+
+    // A stable radix sort retains particle, chord and subsegment order at each
+    // face. Start each sequential sum with its original native current.
+    check(radix::DeviceRadixSort::SortPairs(s.scratch.data(),sortBytes,s.keys.data(),s.sortedKeys.data(),
+          s.terms.data(),s.sortedTerms.data(),static_cast<int>(pairs),0,bits),
+          "sort shaped current by face");
+    foldCurrent<<<(pairs+threads-1)/threads,threads>>>(s.sortedKeys.data(),s.sortedTerms.data(),
+        pairs,grid.discard,s.devicePatch.data());
+    checkLaunch("sum ordered shaped current contributions");
+  }
+}
+
+Storage& depositStorage() {
+  static thread_local Storage storage;
+  return storage;
+}
+
 std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
          const DepositComponent (&current)[3],int nx,int ny,
          unsigned depth,bool lower,bool upper,const ResidentDeposit* resident, const unsigned* refs) {
@@ -320,29 +443,10 @@ std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
                      resident?refs+half:nullptr);
   };
 
-  DepositGrid grid={}; grid.nx=nx; grid.ny=ny;
-  // Split widely separated particle clouds before allocating their bounding box.
-  constexpr unsigned maximumPatch=4*1024*1024;
-  for (int a=0;a<3;++a) {
-    const auto& c=current[a];
-    Patch& p=grid.components[a];
-    p.x=std::max(0,minCell[0]-1);
-    p.y=std::max(0,minCell[1]);
-    p.z=std::max(lower?-static_cast<int>(depth):0,minCell[2]-1);
-    p.width=std::max(0,std::min(c.nx,maxCell[0]+(a==0?2:3))-p.x);
-    p.height=std::max(0,std::min(c.ny,maxCell[1]+(a==1?1:2))-p.y);
-    p.planes=std::max(0,std::min(c.nz+(upper?static_cast<int>(depth):0),
-                                  maxCell[2]+(a==2?2:3))-p.z);
-    const std::size_t plane=static_cast<std::size_t>(p.width)*p.height;
-    if (p.planes && plane>(maximumPatch-grid.discard)/static_cast<unsigned>(p.planes)) {
-      return split();
-    }
-    p.offset=grid.discard;
-    grid.discard+=static_cast<unsigned>(plane)*p.planes;
-  }
+  DepositGrid grid;
+  if (!makePatch(grid,nx,ny,minCell,maxCell,current,depth,lower,upper)) return split();
   if (!grid.discard) return 0;
 
-  const unsigned pairs=static_cast<unsigned>(count)*facesPerSegment;
   // A compact patch stays dense independently of the number of trajectories.
   // Equal-sized tiles bound the contributions table and leave one device
   // current patch live throughout the original, ordered segment batch.
@@ -392,33 +496,7 @@ std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
     }
     s.segments.upload(segments,count);
   }
-  constexpr unsigned threads=128;
-  if (denseTile) {
-    for (unsigned first=0;first<count;first+=denseTile) {
-      const unsigned n=std::min(denseTile,static_cast<unsigned>(count)-first);
-      const unsigned terms=grid.discard*n;
-      clearDense<<<std::min(2048u,(terms+threads-1)/threads),threads>>>(s.terms.data(),terms);
-      checkLaunch("initialize dense shaped current terms");
-      emitContributions<true><<<(n+threads-1)/threads,threads>>>(
-          grid,s.segments.data()+first,n,nullptr,s.terms.data());
-      checkLaunch("emit dense shaped current contributions");
-      foldDense<<<grid.discard,foldThreads>>>(s.terms.data(),n,s.devicePatch.data());
-      checkLaunch("sum dense shaped current contributions");
-    }
-  } else {
-    emitContributions<false><<<(count+threads-1)/threads,threads>>>(
-        grid,s.segments.data(),count,s.keys.data(),s.terms.data());
-    checkLaunch("emit shaped current contributions");
-
-    // A stable radix sort retains particle, chord and subsegment order at each
-    // face. Start each sequential sum with its original native current.
-    check(radix::DeviceRadixSort::SortPairs(s.scratch.data(),sortBytes,s.keys.data(),s.sortedKeys.data(),
-          s.terms.data(),s.sortedTerms.data(),static_cast<int>(pairs),0,bits),
-          "sort shaped current by face");
-    foldCurrent<<<(pairs+threads-1)/threads,threads>>>(s.sortedKeys.data(),s.sortedTerms.data(),
-        pairs,grid.discard,s.devicePatch.data());
-    checkLaunch("sum ordered shaped current contributions");
-  }
+  foldSegments(s,grid,static_cast<unsigned>(count),denseTile,bits,sortBytes);
   s.devicePatch.download(s.hostPatch.data(),s.hostPatch.size());
   transferRows(grid,current,depth,s.hostPatch.data(),true);
   return reused;
@@ -426,10 +504,66 @@ std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
 
 } // namespace
 
+bool depositOrbitBatch(const ResidentOrbits& orbits,std::size_t first,std::size_t count,
+                       const DepositGeometry& geometry,const int (&low)[3],const int (&high)[3],
+                       const DepositComponent (&current)[3],int nx,int ny,std::size_t& segments) {
+  if (!count || first>=orbits.count || count>orbits.count-first ||
+      count>std::numeric_limits<unsigned>::max()/4) return false;
+  DepositGrid grid;
+  if (!makePatch(grid,nx,ny,low,high,current,0,false,false) || !grid.discard) return false;
+  auto& s=depositStorage();
+  const unsigned rows=static_cast<unsigned>(count), blocks=(rows+orbitBlock-1)/orbitBlock;
+  if (!fits(growth(s.orbitOffsets,rows)+growth(s.blockOffsets,blocks))) return false;
+  try { s.orbitOffsets.resize(rows); s.blockOffsets.resize(blocks); }
+  catch (const std::length_error&) { return false; }
+  catch (const std::bad_alloc&) { return false; }
+  indexOrbitSegments<<<blocks,orbitBlock>>>(orbits,geometry,first,rows,s.orbitOffsets.data(),
+                                           s.blockOffsets.data());
+  checkLaunch("index resident trajectory segments in particle order");
+  std::vector<unsigned> offsets(blocks+1);
+  s.blockOffsets.download(offsets.data()+1,blocks);
+  for (unsigned b=0;b<blocks;++b) offsets[b+1]+=offsets[b];
+  s.blockOffsets.upload(offsets.data(),blocks);
+
+  unsigned capacity=std::min<unsigned>(maximumDepositBatch,offsets.back()),bits=0;
+  for (unsigned k=grid.discard;k;k>>=1) ++bits;
+  unsigned dense=0;
+  std::size_t sortBytes=0;
+  // Reserve enough for the largest tile before mutating J. Subsequent tiles
+  // reuse this one current patch and their boundaries preserve face sum order.
+  for (;;) {
+    dense=grid.discard<=384 ? std::min(capacity,8u*1024*1024/grid.discard) : 0;
+    bool ready=false;
+    try { ready=prepare(s,grid.discard,capacity,dense,bits,sortBytes); }
+    catch (const std::length_error&) {}
+    catch (const std::bad_alloc&) {}
+    if (ready) break;
+    if (capacity<=4*orbitBlock) return false;
+    capacity=std::max(4*orbitBlock,capacity/2);
+  }
+  s.hostPatch.resize(grid.discard);
+  transferRows(grid,current,0,s.hostPatch.data(),false);
+  s.devicePatch.upload(s.hostPatch.data(),s.hostPatch.size());
+  for (unsigned begin=0;begin<blocks;) {
+    unsigned end=begin+1;
+    while (end<blocks && offsets[end+1]-offsets[begin]<=capacity) ++end;
+    const unsigned n=offsets[end]-offsets[begin];
+    packOrbitSegments<<<end-begin,orbitBlock>>>(orbits,geometry,first,rows,begin,offsets[begin],
+                      s.orbitOffsets.data(),s.blockOffsets.data(),s.segments.data());
+    checkLaunch("prepare ordered interior current directly from device orbits");
+    foldSegments(s,grid,n,dense,bits,sortBytes);
+    begin=end;
+  }
+  s.devicePatch.download(s.hostPatch.data(),s.hostPatch.size());
+  transferRows(grid,current,0,s.hostPatch.data(),true);
+  segments=offsets.back();
+  return true;
+}
+
 std::size_t depositBinomialXZ(const DepositSegment* segments,std::size_t count,
                        const DepositComponent (&current)[3],int nx,int ny,
                        unsigned depth,bool lower,bool upper,const ResidentDeposit* resident) {
-  static thread_local Storage storage;
+  auto& storage=depositStorage();
   std::size_t reused=0;
   const unsigned* refs=resident?resident->references:nullptr;
   while (count) {

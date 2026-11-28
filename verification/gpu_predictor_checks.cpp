@@ -1,4 +1,5 @@
 #include "gpu_runtime.h"
+#include "gpu_gather.h"
 #include "longitudinal_shape.h"
 #include "runtime_util.h"
 #include "source_coupling.h"
@@ -18,6 +19,51 @@ struct Result {
   int wideRejections=0;
   unsigned long long deviceTrials=0;
 };
+
+// Bracket a contiguous device-only span with normal queued particles. The
+// native oracle uses the same measured endpoints, including tied plane cuts.
+void checkOrbitBatch(EBFieldGrid& actual,EBFieldGrid& reference,const FieldVector<Double>& origin,
+                     const std::vector<RelativisticParticleSI>& particles) {
+  const auto& g=actual.geometry();
+  gpu::TrialOrbits orbits;
+  std::vector<gpu::TrialSeed> seeds(particles.size());
+  std::vector<gpu::GatherChord> chords(seeds.size());
+  std::vector<gpu::GatherFields> fields(seeds.size());
+  std::vector<FieldVector<Double>> ends(seeds.size());
+  for (std::size_t n=0;n<seeds.size();++n) {
+    const auto& p=particles[n];
+    seeds[n].mass=p.mass;
+    seeds[n].charge=p.charge;
+    chords[n].slot=n;
+    for (unsigned d=0;d<3;++d) {
+      seeds[n].x[d]=p.position[d]; seeds[n].u[d]=p.properVelocity[d];
+      chords[n].start[d]=chords[n].middle[d]=(p.position[d]-origin[d])/g.dx;
+    }
+  }
+  const gpu::GatherBox box={{3,3,3},{15,15,15}};
+  const YeeComponent old[]={actual.ex(),actual.ey(),actual.ez()};
+  if (!orbits.begin(seeds) ||
+      !gpu::gatherBinomialXZ(actual,old,box,chords.data(),fields.data(),seeds.size(),&orbits))
+    throw std::runtime_error("Could not prepare orbit batch comparison");
+  orbits.advance(0.,g.dt,1,SI::c,seeds.size(),{},[&](std::size_t first,std::size_t n,const gpu::TrialState* tile) {
+    for (std::size_t j=0;j<n;++j) for (unsigned d=0;d<3;++d) ends[first+j][d]=tile[j].x[d];
+  });
+  longitudinal_shape::Current device(actual,MPI_COMM_WORLD,longitudinal_shape::Shape::LinearBinomial3,3,true,true);
+  longitudinal_shape::Current cpu(reference,MPI_COMM_WORLD,longitudinal_shape::Shape::LinearBinomial3,3,true);
+  for (std::size_t i=0;i<particles.size();++i)
+    cpu.deposit(origin,particles[i].position,ends[i],particles[i].charge);
+  const int low[]={5,5,5},high[]={12,12,12};
+  device.deposit(origin,particles.front().position,ends.front(),particles.front().charge);
+  if (!device.depositResidentBatch(orbits.resident(),origin,low,high,1,seeds.size()-2))
+    throw std::runtime_error("Device-only interior span was not applied");
+  device.deposit(origin,particles.back().position,ends.back(),particles.back().charge);
+  cpu.complete(); device.complete();
+  for (unsigned a=0;a<3;++a) {
+    const auto& ref=cpu.component(a);
+    if (std::memcmp(ref.data(),device.component(a).data(),ref.size()*sizeof(double)))
+      throw std::runtime_error("Ordered device-only span disagrees with native face current");
+  }
+}
 
 // Compare the current from the actual device orbit with the native CPU integral
 // of those same endpoints. Mixed batches must preserve the order of additions.
@@ -97,6 +143,94 @@ void checkResidentCurrent(const std::string& directory, int rank) {
   if (!rank) std::cout<<"Ordered trial current, rank 0: resident orbits="<<hits
                       <<" coincident crossings="<<tied<<" distinct crossings="<<distinct
                       <<" current patch readbacks="<<patchReads<<'\n';
+  // The 4 MiB fixture already occupies sort buffers with the split batch above.
+  // Its production fallback is exercised separately under the same budget.
+  if (!budget || std::string(budget)!="4") checkOrbitBatch(actual,reference,origin,seeds);
+}
+
+// Compare clipped currents but full-orbit convergence and replay. One
+// particle in the middle of the input order reaches the artificial side.
+std::vector<long double> certifiedTrial(bool device,bool side,bool fallback,
+                                        const std::string& directory,int rank,bool endpointsOnly=false) {
+  if (setenv("APRL_USE_GPU",device?"1":"0",1)!=0) throw std::runtime_error("Cannot select GPU backend");
+  const double h=std::ldexp(1.,-20),dt=.375*h/SI::c;
+  EBGridGeometry g(18,18,18,h,h,h,dt);
+  EBFieldGrid field(g);
+  FieldVector<Double> origin(0.);
+  origin[2]=rank*g.nz*h;
+  FieldVector<Double> lower(origin),upper(origin);
+  for (unsigned d=0;d<3;++d) { lower[d]+=3*h;upper[d]+=15*h; }
+  if (side) upper[0]=12*h;
+  for (std::size_t i=0;i<field.ex().size();++i) field.ex().data()[i]=1.e7*(1.+(i%13)/32.);
+  for (std::size_t i=0;i<field.by().size();++i) field.by().data()[i]=.006*(1.+(i%7)/16.);
+  std::vector<RelativisticParticleSI> particles(257);
+  constexpr std::size_t crossing=143;
+  for (std::size_t i=0;i<particles.size();++i) {
+    auto& p=particles[i];
+    p.id=rank*particles.size()+i+1; p.weight=1.;p.mass=SI::electronMass;
+    p.charge=i%3 ? -SI::elementaryCharge : SI::elementaryCharge;
+    for (int d=0;d<3;++d) {
+      p.position[d]=origin[d]+(7.+((d+1)*i%23)/16.)*h;
+      p.properVelocity[d]=.7-.15*d;
+    }
+    if (i==crossing) p.position[0]=(12.-1./32.)*h;
+  }
+  SIFieldSourceSet sources; BoostFrameTransform frame;frame.setFromGamma(1.,SI::c,0.);
+  ConservativeSourceCoupling coupling(MPI_COMM_WORLD,directory,false,false,true,true,false,true);
+  const unsigned steps=endpointsOnly?1u:3u;
+  coupling.begin(field,origin,particles);
+  std::vector<long double> result;
+  for (unsigned turn=0;turn<2;++turn) {
+    field.clearCurrent();
+    coupling.beginTrial();coupling.exchangeCandidate();
+    if (!turn) {
+      coupling.prepareDeviceStarts(particles,sources,frame,0.,dt,steps);
+      coupling.prepareInitialGather(particles,dt);
+    }
+    std::size_t returned=0;
+    const auto clip=[&](std::size_t row,const RelativisticParticleSI& end) {
+      const auto& p=particles[row];
+      if (!side || row!=crossing || !(p.position[0]<upper[0] && end.position[0]>upper[0]))
+        throw std::runtime_error("Unexpected sparse physical boundary candidate");
+      const double t=(upper[0]-p.position[0])/(end.position[0]-p.position[0]);
+      FieldVector<Double> clipped(p.position);
+      for (int d=0;d<3;++d) clipped[d]+=t*(end.position[d]-p.position[d]);
+      coupling.longitudinalCurrent()->deposit(origin,p.position,clipped,p.charge);
+      ++returned;
+    };
+    const bool fast=device && !(turn && fallback);
+    if (fast) {
+      if (!coupling.tryInteriorTrial(lower,upper,clip)) throw std::runtime_error("Rank-local certification failed");
+    } else {
+      coupling.prepareTrialOrbits();
+      for (std::size_t i=0;i<particles.size();++i) {
+        auto p=particles[i];coupling.push(p,sources,frame,0.,dt,steps,nullptr,nullptr,nullptr);
+        if (p.position[0]>upper[0]) clip(i,p);
+        else coupling.longitudinalCurrent()->deposit(origin,particles[i].position,p.position,p.charge);
+      }
+    }
+    if (returned!=std::size_t(side)) throw std::runtime_error("Sparse boundary row was lost");
+    coupling.completeCurrent();
+    for (unsigned d=0;d<3;++d) {
+      const auto& j=coupling.longitudinalCurrent()->component(d);
+      result.insert(result.end(),j.data(),j.data()+j.size());
+    }
+    field.ex()(8,8,8)+=3.e5;
+    coupling.exchangeCandidate();
+    auto residual=coupling.localResidual();
+    result.insert(result.end(),residual.begin(),residual.end());
+  }
+  const auto beforeReplay=gpu::resourceUsage().downloadBytes;
+  coupling.setReplay(true,endpointsOnly);
+  if (device && endpointsOnly && !fallback &&
+      gpu::resourceUsage().downloadBytes-beforeReplay!=particles.size()*sizeof(gpu::TrialState))
+    throw std::runtime_error("Unobserved replay read more than the committed endpoints");
+  for (auto p:particles) {
+    BorisWork work;coupling.push(p,sources,frame,0.,dt,steps,nullptr,endpointsOnly?nullptr:&work,nullptr);
+    for (int d=0;d<3;++d) {result.push_back(p.position[d]);result.push_back(p.properVelocity[d]);}
+    result.push_back(work.gridWork);result.push_back(work.totalDeltaK);
+  }
+  return result;
 }
 
 Result run(bool device,bool compact,bool replaceFirst,unsigned sourceType,unsigned steps,const std::string& directory,int rank) {
@@ -211,6 +345,18 @@ int main(int argc,char** argv) {
     aprl::createDirectories(argv[1],MPI_COMM_WORLD);
     aprl::gpu::configureForRank(rank);
     checkResidentCurrent(argv[1],rank);
+    const auto budget=std::getenv("APRL_GPU_MEMORY_LIMIT_MIB");
+    if (!budget || std::string(budget)!="4") {
+      for (bool side:{false,true}) {
+        const auto reference=certifiedTrial(false,side,false,argv[1],rank);
+        for (bool fallback:{false,true})
+          if (reference!=certifiedTrial(true,side,fallback,argv[1],rank))
+            throw std::runtime_error("Certified interior trajectory, clipped current, residual or replay differs");
+      }
+      if (certifiedTrial(false,true,false,argv[1],rank,true)!=certifiedTrial(true,true,false,argv[1],rank,true))
+        throw std::runtime_error("Endpoint-only committed particle states differ from CPU");
+      if (!rank) std::cout<<"Certified dense and sparse-side current, residual and replay agree with CPU\n";
+    }
     long long tested=0,exact=0,rejected=0,deviceTrials=0;
     for (unsigned mode=0;mode<6;++mode) {
       const bool compact=(mode==2),replaceFirst=(mode==1);

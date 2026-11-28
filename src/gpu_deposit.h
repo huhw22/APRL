@@ -52,6 +52,12 @@ struct ResidentDeposit {
   const unsigned* references; // nativeSegmentBit | host segment index, or chord index * 4 + cut
 };
 
+// The caller has certified all rows in this range as native interior orbits
+// and supplies enclosing cell indices. False leaves this range unapplied.
+bool depositOrbitBatch(const ResidentOrbits&,std::size_t first,std::size_t count,
+                       const DepositGeometry&,const int (&low)[3],const int (&high)[3],
+                       const DepositComponent (&current)[3],int nx,int ny,std::size_t& segments);
+
 std::size_t depositBinomialXZ(const DepositSegment* segments, std::size_t count,
                        const DepositComponent (&current)[3], int nx, int ny,
                        unsigned depth, bool lower, bool upper,

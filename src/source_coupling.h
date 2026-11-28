@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <functional>
 #include <mpi.h>
 #include "eb_particles.h"
 namespace aprl {
@@ -22,7 +23,7 @@ public:
   void depositFrozenSourceSupport(const FieldVector<Double>& begin,const FieldVector<Double>& end,Double charge,bool recordWork);
   void completeCurrent();
   void beginTrial();
-  void setReplay(bool enabled);
+  void setReplay(bool enabled,bool endpointsOnly=false);
   void exchangeCandidate();
 #ifdef APRL_HAS_GPU
   // Prefetch full-step fields for local active particles after exchanging
@@ -30,10 +31,14 @@ public:
   void prepareDeviceStarts(const std::vector<RelativisticParticleSI>&,const SIFieldSourceSet&,
                            const BoostFrameTransform&,Double time,Double dt,unsigned substeps);
   void prepareTrialOrbits();
+  // Called in a restored trial on the same particles supplied to begin().
+  // On acceptance their end states are needed on the host only at replay.
+  bool tryInteriorTrial(const FieldVector<Double>& lower,const FieldVector<Double>& upper,
+      const std::function<void(std::size_t,const RelativisticParticleSI&)>& boundary={});
   unsigned long long deviceTrialPushes() const;
   bool depositDeviceTrial(std::size_t slotHint,const RelativisticParticleSI& before,
                           const RelativisticParticleSI& after);
-  void prepareInitialGather(const std::vector<RelativisticParticleSI>&,Double dt);
+  void prepareInitialGather(const std::vector<RelativisticParticleSI>&,Double dt,bool deviceFirst=false);
 #endif
   void applyCurrentSource(Double sign);
   std::array<Double,4> localResidual(); // force, absolute work defect, work scale, active calls
