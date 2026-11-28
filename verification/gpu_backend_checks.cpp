@@ -585,8 +585,8 @@ void checkDeposit(bool budgetTest=false)
   constexpr int depth=3;
   Vec origin; origin[0]=0.18; origin[1]=-0.11; origin[2]=0.52;
   for (unsigned mask=0; mask<6; ++mask) {
-    // In the normal run, a 348-face patch and 32,767 segments exceed
-    // the 64 MiB full dense table; an odd count gives unequal final tiles.
+    // In the normal run a 348-face patch and 32,767 segments exceed the
+    // logical dense tile limit. An odd count gives unequal final tiles.
     // In the limited run the last patch alone exceeds the four MiB cap.
     const bool tiled=!budgetTest && mask==5;
     const bool forceHost=budgetTest && mask==5;
@@ -667,7 +667,8 @@ void checkDeposit(bool budgetTest=false)
       require(batch.size()==orbits, "Compact test chords crossed a cell");
       require(after.downloadBytes-beforeResources.downloadBytes==348*sizeof(double),
               "Compact test did not cover 348 native faces");
-      require(gpu::launchCount()-before>=6,
+      // Each tagged tile emits its 64 slots, then folds them into current.
+      require(gpu::launchCount()-before>=4,
               "Oversized compact patch launched "+std::to_string(gpu::launchCount()-before)+" kernels");
       require(after.downloads-beforeResources.downloads==1 && after.uploads-beforeResources.uploads==2,
               "Compact deposition tiles did not share a single current transfer");
@@ -681,6 +682,119 @@ void checkDeposit(bool budgetTest=false)
     std::cout << "Ordered shaped current collar mask=" << mask << " segments="
               << batch.size() << " signed face current matches CPU" << '\n';
   }
+}
+
+void checkOrderedDepositGaps()
+{
+  constexpr int extent=8;
+  const EBGridGeometry geometry(extent,extent,extent,1.,1.,1.,1.);
+  FieldVector<Double> origin;
+  for (int d=0;d<3;++d) origin[d]=0.;
+  YeeComponent expected[3], actual[3];
+  gpu::DepositComponent current[3];
+  for (unsigned d=0;d<3;++d) {
+    const int nx=extent+(d!=0), ny=extent+(d!=1), nz=extent+(d!=2);
+    expected[d].resize(nx,ny,nz);
+    expected[d].fill(-0.);
+    actual[d]=expected[d];
+    current[d]={actual[d].data(),nullptr,nullptr,nx,ny,nz};
+  }
+
+  // Only four of these chords touch the first cloud. Two entire 128-chord
+  // groups miss it, while the final group contains only three chords.
+  std::vector<gpu::DepositSegment> segments(515);
+  const double large=std::ldexp(1.,55);
+  for (std::size_t i=0;i<segments.size();++i) {
+    const bool firstCloud=i==31 || i==64 || i==384 || i==514;
+    auto& s=segments[i];
+    s.cell[0]=3; s.cell[1]=firstCloud ? 2 : 5; s.cell[2]=3;
+    s.start[0]=3.25; s.start[1]=s.cell[1]; s.start[2]=3.5;
+    s.delta[0]=0.25;
+    s.scale[0]=-1.;
+    if (firstCloud) {
+      s.scale[0]=1.;
+      if (i==31) s.scale[0]=large;
+      if (i==384) s.scale[0]=-large;
+    }
+    s.last=1.;
+    FieldVector<Double> begin,end;
+    for (int d=0;d<3;++d) {
+      begin[d]=s.start[d];
+      end[d]=begin[d]+s.delta[d];
+    }
+    longitudinal_shape::weights(geometry,origin,begin,end,
+      [&](unsigned d,long long x,long long y,long long z,double weight) {
+        if (d==0) expected[d](x,y,z)+=s.scale[d]*weight;
+      },longitudinal_shape::Shape::LinearBinomial3,true);
+  }
+  require(expected[0](3,2,3)==3./16., "Fixture lost its order-sensitive cancellation");
+  require(expected[0](3,3,3)==0. && !std::signbit(expected[0](3,3,3)),
+          "Positive zero on the cloud edge must change the incoming negative zero");
+  require(expected[0](3,4,3)==0. && std::signbit(expected[0](3,4,3)) &&
+          expected[0](3,6,3)==0. && std::signbit(expected[0](3,6,3)),
+          "Untouched faces and faces receiving only negative zero must retain negative zero");
+  selectGpu(true);
+  const auto before=gpu::launchCount();
+  gpu::depositBinomialXZ(segments.data(),segments.size(),current,extent,extent,0,false,false);
+  require(gpu::launchCount()>before,"Compact gapped deposit must run on device");
+  for (unsigned d=0;d<3;++d)
+    require(std::memcmp(actual[d].data(),expected[d].data(),expected[d].size()*sizeof(double))==0,
+            "Ordered compact deposit changed signed zero or the order of current additions");
+  std::cout<<"Ordered compact deposit preserves sparse face sums and signed zero\n";
+}
+
+void checkOrderedLowerHaloReuse()
+{
+  constexpr int extent=8,depth=4;
+  const EBGridGeometry geometry(extent,extent,extent,1.,1.,1.,1.);
+  FieldVector<Double> origin;
+  for (int d=0;d<3;++d) origin[d]=0.;
+  YeeComponent expected[3][2],actual[3][2]; // Interior and lower halo
+  gpu::DepositComponent current[3];
+  for (int d=0;d<3;++d) {
+    const int nx=extent+(d!=0),ny=extent+(d!=1),nz=extent+(d!=2);
+    for (int region=0;region<2;++region) {
+      expected[d][region].resize(nx,ny,region ? depth : nz);
+      expected[d][region].fill(-0.);
+      actual[d][region]=expected[d][region];
+    }
+    current[d]={actual[d][0].data(),actual[d][1].data(),nullptr,nx,ny,nz};
+  }
+  selectGpu(true);
+  std::vector<gpu::DepositSegment> segments(257);
+  for (int pass=0;pass<2;++pass) {
+    for (unsigned i=0;i<segments.size();++i) {
+      auto& s=segments[i];
+      s.cell[0]=s.cell[1]=3;
+      s.cell[2]=(i+pass)%2 ? -3 : 1;
+      const double charge=((i%5==0) != (pass==1)) ? -1. : 1.;
+      FieldVector<Double> begin,end;
+      for (unsigned d=0;d<3;++d) {
+        s.start[d]=s.cell[d]+0.25;
+        s.delta[d]=(pass && (i+d)%3==0) ? 0. : (d==1 ? -0.125 : 0.125);
+        s.scale[d]=charge*s.delta[d];
+        begin[d]=s.start[d]; end[d]=begin[d]+s.delta[d];
+      }
+      s.last=1.;
+      longitudinal_shape::weights(geometry,origin,begin,end,
+        [&](unsigned d,long long x,long long y,long long z,double weight) {
+          if (s.scale[d]!=0.) expected[d][z<0](x,y,z<0 ? z+depth : z)+=s.scale[d]*weight;
+        },longitudinal_shape::Shape::LinearBinomial3,true);
+    }
+    const auto launches=gpu::launchCount();
+    const auto bytes=gpu::resourceUsage().downloadBytes;
+    gpu::depositBinomialXZ(segments.data(),segments.size(),current,extent,extent,depth,true,false);
+    require(gpu::launchCount()>launches && gpu::resourceUsage().downloadBytes-bytes==136*sizeof(double),
+            "Lower-halo fixture must cover 136 native faces on device");
+    require(expected[0][1](3,3,0)!=0. && expected[0][0](3,3,1)!=0.,
+            "Lower-halo fixture must write the deepest halo and the physical domain");
+    for (int d=0;d<3;++d) for (int region=0;region<2;++region) {
+      const auto& ref=expected[d][region];
+      require(std::memcmp(actual[d][region].data(),ref.data(),ref.size()*sizeof(double))==0,
+              "Reused compact current scratch changed a lower halo or interior face");
+    }
+  }
+  std::cout<<"Ordered compact deposit matches CPU through two lower-halo passes\n";
 }
 
 void checkLargePotentials(bool tightBudget=false)
@@ -884,6 +998,8 @@ int main(int argc,char** argv)
     checkResidentElectric(8);
     checkResidentElectric(15);
     checkGather();
+    checkOrderedDepositGaps();
+    checkOrderedLowerHaloReuse();
     checkDeposit();
     checkPotentials();
     checkLargePotentials();

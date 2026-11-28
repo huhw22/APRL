@@ -15,6 +15,7 @@ namespace radix = cub;
 
 #include <algorithm>
 #include <cstring>
+#include <cstdint>
 #include <vector>
 #include <new>
 
@@ -22,6 +23,7 @@ namespace aprl { namespace gpu {
 namespace {
 
 constexpr int facesPerSegment = 24 + 16 + 24;
+constexpr unsigned maxDenseFaces=384;
 
 struct Patch {
   int x, y, z, width, height, planes;
@@ -34,7 +36,27 @@ struct DepositGrid {
   unsigned discard;
 };
 
-template<bool Dense>
+// A segment visits every residue class once within each component stencil.
+// Absolute coordinates give a face the same slot for all segments, even in a halo.
+APRL_SHAPE_HOST_DEVICE inline unsigned modThree(long long v) {
+  const int r=static_cast<int>(v%3);
+  return static_cast<unsigned>(r<0 ? r+3 : r);
+}
+
+APRL_SHAPE_HOST_DEVICE inline unsigned shapeSlot(unsigned a,long long i,long long j,long long k) {
+  const unsigned x=static_cast<unsigned>(i), y=static_cast<unsigned>(j), z=static_cast<unsigned>(k);
+  if (a==0) return ((z&3u)*2+(y&1u))*3+modThree(i);
+  if (a==1) return 24+(z&3u)*4+(x&3u);
+  return 40+(modThree(k)*2+(y&1u))*4+(x&3u);
+}
+
+// A segment can hit all 64 faces in a single cell. Keep direct summation on
+// small patches; beyond two stencils at most half the entries can contribute.
+bool useShapeSlots(unsigned faces) { return faces>2*facesPerSegment && faces<=maxDenseFaces; }
+
+enum class TermLayout { SortedPairs, DenseFaces, ShapeSlots };
+
+template<TermLayout layout>
 struct Emit {
   const DepositGrid& grid;
   const double* scale;
@@ -42,6 +64,7 @@ struct Emit {
   double* terms;
   int position;
   unsigned segment, count;
+  std::uint16_t* tags;
 
   APRL_SHAPE_HOST_DEVICE void operator()(unsigned a, long long i, long long j,
                                          long long k, double weight) {
@@ -51,7 +74,12 @@ struct Emit {
     if (scale[a]!=0. && x>=0 && x<p.width && y>=0 && y<p.height &&
         z>=0 && z<p.planes)
       key=p.offset+static_cast<unsigned>((z*p.height+y)*p.width+x);
-    if (Dense) {
+    if (layout==TermLayout::ShapeSlots) {
+      const auto index=static_cast<std::size_t>(shapeSlot(a,i,j,k))*count+segment;
+      // All 64 tags are overwritten, including clipped or zero-scale slots.
+      tags[index]=static_cast<std::uint16_t>(key);
+      if (key!=grid.discard) terms[index]=scale[a]*weight;
+    } else if (layout==TermLayout::DenseFaces) {
       if (key!=grid.discard) terms[static_cast<std::size_t>(key)*count+segment]=scale[a]*weight;
     } else {
       keys[position]=key;
@@ -167,13 +195,13 @@ __global__ void restoreResidentSegments(ResidentOrbits orbits,DepositGeometry ge
   }
 }
 
-template<bool Dense>
+template<TermLayout layout>
 __global__ void emitContributions(DepositGrid grid, const DepositSegment* segments,
-                                  unsigned count, unsigned* keys, double* terms) {
+                                  unsigned count, unsigned* keys, double* terms,std::uint16_t* tags=nullptr) {
   const unsigned s=blockDim.x*blockIdx.x+threadIdx.x;
   if (s>=count) return;
   const auto& segment=segments[s];
-  Emit<Dense> emit={grid,segment.scale,keys,terms,static_cast<int>(s*facesPerSegment),s,count};
+  Emit<layout> emit={grid,segment.scale,keys,terms,static_cast<int>(s*facesPerSegment),s,count,tags};
   longitudinal_shape::binomialXZSegment(grid,segment.start,segment.delta,
                                        segment.first,segment.last,emit);
 }
@@ -197,6 +225,17 @@ __global__ void clearDense(double* values,unsigned n) {
     values[i]=-0.; // x + (-0) preserves x, including the sign of either zero.
 }
 
+__device__ unsigned faceSlot(const DepositGrid& grid,unsigned key) {
+  const unsigned a=key>=grid.components[2].offset ? 2u : (key>=grid.components[1].offset ? 1u : 0u);
+  const Patch& p=grid.components[a];
+  const unsigned index=key-p.offset;
+  const unsigned column=index/static_cast<unsigned>(p.width);
+  const int i=p.x+static_cast<int>(index%p.width);
+  const int j=p.y+static_cast<int>(column%p.height);
+  const int k=p.z+static_cast<int>(column/p.height);
+  return shapeSlot(a,i,j,k);
+}
+
 constexpr unsigned foldThreads=128;
 __global__ void foldDense(const double* terms,unsigned count,double* current) {
   __shared__ double tile[foldThreads];
@@ -218,11 +257,54 @@ __global__ void foldDense(const double* terms,unsigned count,double* current) {
   if (!lane) current[key]=sum;
 }
 
+// Each wave packs matching terms in segment order. Stage four consecutive
+// groups before the block barrier, then replay them with native rounding.
+__global__ void foldShapeSlots(DepositGrid grid,const std::uint16_t* tags,
+                              const double* terms,unsigned count,double* current) {
+  constexpr unsigned tiles=4;
+  __shared__ double tile[tiles*foldThreads];
+  __shared__ unsigned liveCounts[tiles*foldThreads/32];
+  const unsigned key=blockIdx.x;
+  const unsigned lane=threadIdx.x;
+  const unsigned wave=lane/warpSize;
+  const unsigned waveLane=lane%warpSize;
+  const auto rowOffset=static_cast<std::size_t>(faceSlot(grid,key))*count;
+  const double* row=terms+rowOffset;
+  double sum=0.;
+  if (!lane) sum=current[key];
+  for (unsigned begin=0;begin<count;begin+=tiles*foldThreads) {
+    for (unsigned t=0;t<tiles;++t) {
+      const unsigned local=begin+t*foldThreads+lane;
+      const bool live=local<count && tags[rowOffset+local]==key;
+      const double term=live ? row[local] : -0.;
+#if defined(__HIPCC__)
+      const unsigned long long mask=__ballot(live);
+#else
+      const unsigned long long mask=__ballot_sync(0xffffffffu,live);
+#endif
+      const unsigned group=t*(foldThreads/warpSize)+wave;
+      if (!waveLane) liveCounts[group]=__popcll(mask);
+      if (live) {
+        const auto earlier=mask & ((1ull<<waveLane)-1);
+        tile[group*warpSize+__popcll(earlier)]=term;
+      }
+    }
+    __syncthreads();
+    if (!lane) {
+      for (unsigned g=0;g<tiles*foldThreads/warpSize;++g)
+        for (unsigned i=0;i<liveCounts[g];++i) sum+=tile[g*warpSize+i];
+    }
+    __syncthreads();
+  }
+  if (!lane) current[key]=sum;
+}
+
 struct Storage {
   Buffer<DepositSegment> segments, external;
   Buffer<unsigned> references, orbitOffsets, blockOffsets;
   std::vector<unsigned> hostReferences;
   Buffer<unsigned> keys, sortedKeys;
+  Buffer<std::uint16_t> tags;
   Buffer<double> terms, sortedTerms, devicePatch;
   Buffer<unsigned char> scratch;
   std::vector<double> hostPatch;
@@ -262,10 +344,13 @@ bool fits(std::size_t bytes) { return !bytes || bytes<=availableDeviceBytes()/2;
 
 bool prepare(Storage& s,unsigned faces,unsigned count,unsigned denseTile,unsigned bits,std::size_t& sortBytes) {
   const std::size_t pairs=static_cast<std::size_t>(count)*facesPerSegment;
-  const std::size_t terms=denseTile ? static_cast<std::size_t>(faces)*denseTile : pairs;
+  const bool slots=denseTile && useShapeSlots(faces);
+  const std::size_t rows=slots ? facesPerSegment : faces;
+  const std::size_t terms=denseTile ? rows*denseTile : pairs;
   const std::size_t base=growth(s.devicePatch,faces)+growth(s.segments,count)+growth(s.terms,terms);
   if (denseTile) {
-    if (!fits(base)) return false;
+    if (!fits(base+(slots ? growth(s.tags,terms) : 0))) return false;
+    if (slots) s.tags.resize(terms);
   } else {
     const auto arrays=base+growth(s.keys,pairs)+growth(s.sortedKeys,pairs)+growth(s.sortedTerms,pairs);
     if (!fits(arrays)) return false;
@@ -389,17 +474,26 @@ void foldSegments(Storage& s,const DepositGrid& grid,unsigned count,unsigned den
   if (denseTile) {
     for (unsigned first=0;first<count;first+=denseTile) {
       const unsigned n=std::min(denseTile,count-first);
+      if (useShapeSlots(grid.discard)) {
+        emitContributions<TermLayout::ShapeSlots><<<(n+threads-1)/threads,threads>>>(
+            grid,s.segments.data()+first,n,nullptr,s.terms.data(),s.tags.data());
+        checkLaunch("emit tagged shaped current slots");
+        foldShapeSlots<<<grid.discard,foldThreads>>>(
+            grid,s.tags.data(),s.terms.data(),n,s.devicePatch.data());
+        checkLaunch("sum tagged shaped current slots");
+        continue;
+      }
       const unsigned terms=grid.discard*n;
       clearDense<<<std::min(2048u,(terms+threads-1)/threads),threads>>>(s.terms.data(),terms);
       checkLaunch("initialize dense shaped current terms");
-      emitContributions<true><<<(n+threads-1)/threads,threads>>>(
+      emitContributions<TermLayout::DenseFaces><<<(n+threads-1)/threads,threads>>>(
           grid,s.segments.data()+first,n,nullptr,s.terms.data());
       checkLaunch("emit dense shaped current contributions");
       foldDense<<<grid.discard,foldThreads>>>(s.terms.data(),n,s.devicePatch.data());
       checkLaunch("sum dense shaped current contributions");
     }
   } else {
-    emitContributions<false><<<(count+threads-1)/threads,threads>>>(
+    emitContributions<TermLayout::SortedPairs><<<(count+threads-1)/threads,threads>>>(
         grid,s.segments.data(),count,s.keys.data(),s.terms.data());
     checkLaunch("emit shaped current contributions");
 
@@ -454,7 +548,7 @@ std::size_t run(Storage& s,const DepositSegment* segments,std::size_t count,
   // Equal-sized tiles bound the contributions table and leave one device
   // current patch live throughout the original, ordered segment batch.
   unsigned denseTile=0;
-  if (grid.discard<=384 && count>=128) {
+  if (grid.discard<=maxDenseFaces && count>=128) {
     constexpr unsigned maxDenseTerms=8*1024*1024;
     const unsigned limit=maxDenseTerms/grid.discard;
     const unsigned tiles=(static_cast<unsigned>(count)+limit-1)/limit;
@@ -778,7 +872,7 @@ bool depositOrbitBatch(const ResidentOrbits& orbits,std::size_t first,std::size_
   // Reserve enough for the largest tile before mutating J. Subsequent tiles
   // reuse this one current patch and their boundaries preserve face sum order.
   for (;;) {
-    dense=grid.discard<=384 ? std::min(capacity,8u*1024*1024/grid.discard) : 0;
+    dense=grid.discard<=maxDenseFaces ? std::min(capacity,8u*1024*1024/grid.discard) : 0;
     bool ready=false;
     try { ready=prepare(s,grid.discard,capacity,dense,bits,sortBytes); }
     catch (const std::length_error&) {}
