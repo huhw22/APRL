@@ -366,10 +366,12 @@ void checkDeposit(bool budgetTest=false)
   using Vec = FieldVector<Double>;
   constexpr int depth=3;
   Vec origin; origin[0]=0.18; origin[1]=-0.11; origin[2]=0.52;
-  for (unsigned mask=0; mask<(budgetTest?6u:5u); ++mask) {
-    // The last case has only a few widely spaced segments. Its patch
-    // alone exceeds the four MiB cap, exercising the exact host fallback.
-    const bool forceHost=mask==5;
+  for (unsigned mask=0; mask<6; ++mask) {
+    // In the normal run, a 348-face patch and 32,767 segments exceed
+    // the 64 MiB full dense table; an odd count gives unequal final tiles.
+    // In the limited run the last patch alone exceeds the four MiB cap.
+    const bool tiled=!budgetTest && mask==5;
+    const bool forceHost=budgetTest && mask==5;
     const int nx=forceHost?68:12, ny=forceHost?68:11, nz=forceHost?68:10;
     const EBGridGeometry geometry(nx,ny,nz,0.6,1.3,0.25,0.035);
     const bool lower=(mask&1)!=0, upper=(mask&2)!=0;
@@ -390,19 +392,26 @@ void checkDeposit(bool budgetTest=false)
     }
 
     std::vector<gpu::DepositSegment> batch;
-    const unsigned orbits=forceHost ? 24 : (budgetTest ? 12001 : 2049);
+    const unsigned orbits=tiled ? 32767 : (forceHost ? 24 : (budgetTest ? 12001 : 2049));
     for (unsigned n=0;n<orbits;++n) {
       const double f=(n%29)/31.;
       const bool far=forceHost && (n%2);
-      const double cx=far ? nx-3. : mask==4?5.+0.5*f:((n%13==0)?0.0:((n%17==0)?nx:5.+0.5*f));
-      const double cy=far ? ny-3. : mask==4?4.+0.3*f:((n%19==0)?ny:4.+0.3*f);
-      const double cz=far ? nz-3. : mask==4?3.+f:((n%11==0)?nz+0.2:((n%7==0)?-0.45:3.+f));
+      double cx=far ? nx-3. : mask==4?5.+0.5*f:((n%13==0)?0.0:((n%17==0)?nx:5.+0.5*f));
+      double cy=far ? ny-3. : mask==4?4.+0.3*f:((n%19==0)?ny:4.+0.3*f);
+      double cz=far ? nz-3. : mask==4?3.+f:((n%11==0)?nz+0.2:((n%7==0)?-0.45:3.+f));
+      double dz=n%3==0?-0.82:0.71;
+      if (tiled) {
+        cx=3.2+n%3+0.05*f;
+        cy=3.3+(n/3)%2+0.05*f;
+        cz=3.5+(n/6)%3+0.05*f;
+        dz=n%3==0?-0.22:0.21;
+      }
       Vec a,b;
       a[0]=origin[0]+geometry.dx*cx; a[1]=origin[1]+geometry.dy*cy;
       a[2]=origin[2]+geometry.dz*cz;
       b[0]=a[0]+(cx==nx?-0.25:(n%5==0?0.:0.38))*geometry.dx;
       b[1]=a[1]+(cy==ny?-0.35:0.21)*geometry.dy;
-      b[2]=a[2]+(n%3==0?-0.82:0.71)*geometry.dz;
+      b[2]=a[2]+dz*geometry.dz;
       const double charge=(n%2==0?1.:-1.)*(1.+f);
       gpu::DepositSegment seg;
       for (int d=0;d<3;++d)
@@ -431,9 +440,17 @@ void checkDeposit(bool budgetTest=false)
     }
     selectGpu(true);
     const auto before=gpu::launchCount();
-    const std::size_t split=batch.size()/3;
+    const auto beforeResources=gpu::resourceUsage();
+    const std::size_t split=tiled ? 0 : batch.size()/3;
     gpu::depositBinomialXZ(batch.data(),split,current,nx,ny,depth,lower,upper);
     gpu::depositBinomialXZ(batch.data()+split,batch.size()-split,current,nx,ny,depth,lower,upper);
+    if (tiled) {
+      const auto after=gpu::resourceUsage();
+      require(batch.size()==orbits && gpu::launchCount()-before>=6,
+              "Oversized compact patch did not use multiple device tiles");
+      require(after.downloads-beforeResources.downloads==1 && after.uploads-beforeResources.uploads==2,
+              "Compact deposition tiles did not share a single current transfer");
+    }
     require((gpu::launchCount()>before)==!forceHost,"Unexpected device or host deposit path");
     if (budgetTest && !forceHost) require(gpu::launchCount()-before>6,"Budget did not exercise adaptive contiguous deposits");
     for (unsigned a=0;a<3;++a) for (unsigned region=0;region<3;++region)

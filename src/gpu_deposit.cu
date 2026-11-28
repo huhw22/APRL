@@ -148,11 +148,11 @@ std::size_t growth(const Buffer<T>& buffer,std::size_t count) {
 // other solver arrays. Cached buffers with sufficient capacity cost nothing.
 bool fits(std::size_t bytes) { return !bytes || bytes<=availableDeviceBytes()/2; }
 
-bool prepare(Storage& s,unsigned faces,unsigned count,bool dense,unsigned bits,std::size_t& sortBytes) {
+bool prepare(Storage& s,unsigned faces,unsigned count,unsigned denseTile,unsigned bits,std::size_t& sortBytes) {
   const std::size_t pairs=static_cast<std::size_t>(count)*facesPerSegment;
-  const std::size_t terms=dense ? static_cast<std::size_t>(faces)*count : pairs;
+  const std::size_t terms=denseTile ? static_cast<std::size_t>(faces)*denseTile : pairs;
   const std::size_t base=growth(s.devicePatch,faces)+growth(s.segments,count)+growth(s.terms,terms);
-  if (dense) {
+  if (denseTile) {
     if (!fits(base)) return false;
   } else {
     const auto arrays=base+growth(s.keys,pairs)+growth(s.sortedKeys,pairs)+growth(s.sortedTerms,pairs);
@@ -241,18 +241,30 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
   if (!grid.discard) return;
 
   const unsigned pairs=static_cast<unsigned>(count)*facesPerSegment;
-  const std::size_t denseTerms=static_cast<std::size_t>(grid.discard)*count;
-  const bool dense=grid.discard<=384 && denseTerms<=8*1024*1024 && count>=128;
+  // A compact patch stays dense independently of the number of trajectories.
+  // Equal-sized tiles bound the contributions table and leave one device
+  // current patch live throughout the original, ordered segment batch.
+  unsigned denseTile=0;
+  if (grid.discard<=384 && count>=128) {
+    constexpr unsigned maxDenseTerms=8*1024*1024;
+    const unsigned limit=maxDenseTerms/grid.discard;
+    const unsigned tiles=(static_cast<unsigned>(count)+limit-1)/limit;
+    denseTile=(static_cast<unsigned>(count)+tiles-1)/tiles;
+  }
   unsigned bits=0;
   for (unsigned k=grid.discard;k;k>>=1) ++bits;
   std::size_t sortBytes=0;
   bool ready=false;
-  try {
-    ready=prepare(s,grid.discard,static_cast<unsigned>(count),dense,bits,sortBytes);
-  } catch (const std::length_error&) {
-    // Another thread may have reserved its buffers since the budget check.
-  } catch (const std::bad_alloc&) {
-    // Recoverable device allocation failure before the first contribution.
+  for (;;) {
+    try {
+      ready=prepare(s,grid.discard,static_cast<unsigned>(count),denseTile,bits,sortBytes);
+    } catch (const std::length_error&) {
+      // Another thread may have reserved its buffers since the budget check.
+    } catch (const std::bad_alloc&) {
+      // Recoverable device allocation failure before the first contribution.
+    }
+    if (ready || denseTile<=128) break;
+    denseTile=(denseTile+1)/2;
   }
   if (!ready) {
     if (count<=64) {
@@ -270,15 +282,18 @@ void run(Storage& s,const DepositSegment* segments,std::size_t count,
   s.devicePatch.upload(s.hostPatch.data(),s.hostPatch.size());
   s.segments.upload(segments,count);
   constexpr unsigned threads=128;
-  if (dense) {
-    clearDense<<<std::min<std::size_t>(2048,(denseTerms+threads-1)/threads),threads>>>(
-        s.terms.data(),static_cast<unsigned>(denseTerms));
-    checkLaunch("initialize dense shaped current terms");
-    emitContributions<true><<<(count+threads-1)/threads,threads>>>(
-        grid,s.segments.data(),count,nullptr,s.terms.data());
-    checkLaunch("emit dense shaped current contributions");
-    foldDense<<<grid.discard,foldThreads>>>(s.terms.data(),count,s.devicePatch.data());
-    checkLaunch("sum dense shaped current contributions");
+  if (denseTile) {
+    for (unsigned first=0;first<count;first+=denseTile) {
+      const unsigned n=std::min(denseTile,static_cast<unsigned>(count)-first);
+      const unsigned terms=grid.discard*n;
+      clearDense<<<std::min(2048u,(terms+threads-1)/threads),threads>>>(s.terms.data(),terms);
+      checkLaunch("initialize dense shaped current terms");
+      emitContributions<true><<<(n+threads-1)/threads,threads>>>(
+          grid,s.segments.data()+first,n,nullptr,s.terms.data());
+      checkLaunch("emit dense shaped current contributions");
+      foldDense<<<grid.discard,foldThreads>>>(s.terms.data(),n,s.devicePatch.data());
+      checkLaunch("sum dense shaped current contributions");
+    }
   } else {
     emitContributions<false><<<(count+threads-1)/threads,threads>>>(
         grid,s.segments.data(),count,s.keys.data(),s.terms.data());
