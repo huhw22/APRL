@@ -263,6 +263,7 @@ namespace aprl
       bool hasActiveSegment;
       bool pendingActivePush;
       bool captureFrozenSegment;
+      bool interiorChord;
     };
     std::vector<RelativisticParticleSI> retained;
     std::vector<ParticleCPMLCarrier> retainedCarriers, retainedRetirementCarriers;
@@ -4921,6 +4922,42 @@ namespace aprl
         retained.push_back(particle);
     };
 
+    // An active, full-step chord in this open box cannot meet a physical
+    // boundary or a rank interface. Use the regular path for ties, invalid
+    // coordinates, frozen or newly released particles, and retirement planes.
+    const bool classifyInterior = movingWindow_ && sourceCoupling_ &&
+      !config_.mesh.ballisticOutsideTransverse && !config_.particleRetirement.enabled;
+    FieldVector<Double> interiorLower(0.), interiorUpper(0.);
+    const Double stepEnd = timeBoxSI_ + globalGeometry_.dt;
+    if (classifyInterior) {
+      const std::size_t cells[] = {globalGeometry_.nx, globalGeometry_.ny, globalGeometry_.nz};
+      const Double spacing[] = {globalGeometry_.dx, globalGeometry_.dy, globalGeometry_.dz};
+      for (unsigned d = 0; d < 3; ++d) {
+        // The outer box uses an FMA while the CPML box can round separately.
+        const Double outer = std::fma(static_cast<Double>(cells[d]), spacing[d], globalOriginBox_[d]);
+        interiorLower[d] = std::max(globalOriginBox_[d], particleCPML_->physicalLower(d));
+        interiorUpper[d] = std::min(outer, particleCPML_->physicalUpper(d));
+      }
+      interiorLower[2] = std::max(interiorLower[2], lowerZ);
+      interiorUpper[2] = std::min(interiorUpper[2], upperZ);
+      // The inverse transform gives a candidate cutoff. Use the actual
+      // forward transform at both step endpoints to certify the entire box.
+      // A one-cell inset leaves near-exit trajectories to the exact solver.
+      const Double exit = movingWindow_->exitLabZ;
+      const Double cutoff = std::min(frame_.boxZFromLabZAndBoxT(exit, timeBoxSI_),
+                                     frame_.boxZFromLabZAndBoxT(exit, stepEnd)) - globalGeometry_.dz;
+      interiorUpper[2] = std::min(interiorUpper[2], cutoff);
+      if (!(frame_.labZFromBoxZT(interiorUpper[2], timeBoxSI_) < exit &&
+            frame_.labZFromBoxZT(interiorUpper[2], stepEnd) < exit))
+        interiorUpper[2] = interiorLower[2];
+    }
+    const auto insideLocalPhysicalBox = [&](const FieldVector<Double>& p) {
+      return p[0] > interiorLower[0] && p[0] < interiorUpper[0] &&
+             p[1] > interiorLower[1] && p[1] < interiorUpper[1] &&
+             p[2] > interiorLower[2] && p[2] < interiorUpper[2];
+    };
+    const bool plainTrial = !config_.energyLedger.enabled && !detectors_ &&
+      !radiationScreen_ && !particleWorkGeometry_;
     const auto prepareParticle = [&](std::size_t index,
                                      ParticleWorkspace::Prepared& result)
       {
@@ -5036,6 +5073,8 @@ namespace aprl
             particle, timeBoxSI_, globalGeometry_.dt, config_.energyLedger.enabled ? &prescribedWork : 0,
             config_.energyLedger.enabled ? &result.borisWork : NULL,
             auditEnabled ? &result.auditTrace : NULL);
+        result.interiorChord = classifyInterior && !particles_[index].frozen &&
+          insideLocalPhysicalBox(start) && insideLocalPhysicalBox(particle.position);
         if(particleWorkGeometry_)result.auditTrace.geometry.finish();
       };
 
@@ -5090,6 +5129,13 @@ namespace aprl
             const std::size_t index = batch + static_cast<std::size_t>(offset);
             ParticleWorkspace::Prepared& result =
               workspace.prepared[static_cast<std::size_t>(offset)];
+            if (plainTrial && result.interiorChord) {
+              // Keep the serial particle order used by the current depositor.
+              depositor.depositSegment(particles_[index].position, result.particle.position,
+                                       result.particle.charge);
+              retained.push_back(result.particle);
+              continue;
+            }
             if(particleWorkGeometry_)particleWorkGeometry_->add(result.auditTrace.geometry);
             RelativisticParticleSI& particle = result.particle;
             FieldVector<Double> start(particles_[index].position);
@@ -5233,21 +5279,23 @@ namespace aprl
             const Double diagnosticStartFraction =
               hasActivationKink ? activationKinkFraction : segmentStartFraction;
             ParticleBoundaryHit diagnosticHit;
-            ActiveSegmentBoundaryHits diagnosticBoundaryHits;
-            if (config_.mesh.movingWindow.enabled)
-              diagnosticBoundaryHits.entersCpml = firstMovingWindowEntry(
-                diagnosticStart, particle.position, diagnosticStartFraction,
-                diagnosticBoundaryHits.cpmlHit);
-            else
-              diagnosticBoundaryHits.entersCpml = particleCPML_->firstEntry(
-                diagnosticStart, particle.position, diagnosticBoundaryHits.cpmlHit);
-            diagnosticBoundaryHits.exitsOuter = particleBoundary_->firstExit(
-              diagnosticStart, particle.position, diagnosticBoundaryHits.outerHit);
-            diagnosticBoundaryHits.entersRetirement = labPlaneCrossing(
-              diagnosticStart, particle.position,
-              diagnosticStartFraction,
-              config_.particleRetirement.entranceZ,
-              diagnosticBoundaryHits.retirementHit);
+            ActiveSegmentBoundaryHits diagnosticBoundaryHits{};
+            if (!result.interiorChord) {
+              if (config_.mesh.movingWindow.enabled)
+                diagnosticBoundaryHits.entersCpml = firstMovingWindowEntry(
+                  diagnosticStart, particle.position, diagnosticStartFraction,
+                  diagnosticBoundaryHits.cpmlHit);
+              else
+                diagnosticBoundaryHits.entersCpml = particleCPML_->firstEntry(
+                  diagnosticStart, particle.position, diagnosticBoundaryHits.cpmlHit);
+              diagnosticBoundaryHits.exitsOuter = particleBoundary_->firstExit(
+                diagnosticStart, particle.position, diagnosticBoundaryHits.outerHit);
+              diagnosticBoundaryHits.entersRetirement = labPlaneCrossing(
+                diagnosticStart, particle.position,
+                diagnosticStartFraction,
+                config_.particleRetirement.entranceZ,
+                diagnosticBoundaryHits.retirementHit);
+            }
             bool hasTerminalEvent = false;
             TrajectoryEvent terminalEvent = TrajectoryEvent::DomainExit;
             Double terminalFraction = 1.0;

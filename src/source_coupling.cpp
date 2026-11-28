@@ -290,11 +290,31 @@ void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSou
      const Double g1=BoostFrameTransform::gammaFromProperVelocity(p.properVelocity);
      Vec mean(before.properVelocity); mean+=p.properVelocity; p.position.pmv(h*SI::c/(g0+g1),mean);
    }
-   BorisWork w;w.gridWork=chargeWork(p.charge,q.usedE,before.position,p.position);w.prescribedWork=chargeWork(p.charge,ee,before.position,p.position);w.totalDeltaK=(long double)p.mass*SI::c*SI::c*deltaGamma(before.properVelocity,p.properVelocity);w.roundoffResidual=w.totalDeltaK-w.gridWork-w.prescribedWork;w.absoluteWork=std::abs(w.gridWork)+std::abs(w.prescribedWork);q.works.push_back(w);
+   // The residual needs grid work in native substep order. Only the
+   // accepted trajectory consumes kinetic-energy and roundoff diagnostics.
+   BorisWork w;
+   w.gridWork=chargeWork(p.charge,q.usedE,before.position,p.position);
+   w.prescribedWork=chargeWork(p.charge,ee,before.position,p.position);
+   q.works.push_back(w);
    if (trial) q.states[n+1]=p; else q.states.push_back(p);
   }q.last=p;q.guess=p.position;
  }
- if(s.replay){q.replayed=true;p=q.last;for(unsigned n=0;n<steps;++n){if(work)work->add(q.works[n]);if(prescribed)*prescribed+=static_cast<Double>(q.works[n].prescribedWork);if(observer)observer->observe(q.states[n],q.states[n+1],time+n*(dt/steps),time+(n+1)*(dt/steps),&q.works[n]);}if(ParticleMomentumProbe::selected(time))ParticleMomentumProbe::record(q.first,p,q.usedE,q.usedB,time,dt);if(ParticleForceProbe::selected(q.first.sourceId))ParticleForceProbe::record(s.completedStep+1,s.rank,q.first,p,q.usedE,q.usedB,time,dt,steps,q.states,q.works,sources,frame);}
+ if(s.replay) {
+  q.replayed=true;
+  p=q.last;
+  for(unsigned n=0;n<steps;++n) {
+   auto& w=q.works[n];
+   w.totalDeltaK=(long double)p.mass*SI::c*SI::c*
+       deltaGamma(q.states[n].properVelocity,q.states[n+1].properVelocity);
+   w.roundoffResidual=w.totalDeltaK-w.gridWork-w.prescribedWork;
+   w.absoluteWork=std::abs(w.gridWork)+std::abs(w.prescribedWork);
+   if(work)work->add(w);
+   if(prescribed)*prescribed+=static_cast<Double>(w.prescribedWork);
+   if(observer)observer->observe(q.states[n],q.states[n+1],time+n*(dt/steps),time+(n+1)*(dt/steps),&w);
+  }
+  if(ParticleMomentumProbe::selected(time))ParticleMomentumProbe::record(q.first,p,q.usedE,q.usedB,time,dt);
+  if(ParticleForceProbe::selected(q.first.sourceId))ParticleForceProbe::record(s.completedStep+1,s.rank,q.first,p,q.usedE,q.usedB,time,dt,steps,q.states,q.works,sources,frame);
+ }
 }
 #ifdef APRL_HAS_GPU
 void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt) {
