@@ -154,6 +154,44 @@ set(DIRECT_EB_SOURCES
 )
 
 add_library(direct_eb_core STATIC ${DIRECT_EB_SOURCES})
+
+set(APRL_GPU_BACKEND "NONE" CACHE STRING "Accelerator implementation: NONE, CUDA or HIP (including DTK)")
+set_property(CACHE APRL_GPU_BACKEND PROPERTY STRINGS NONE CUDA HIP)
+if(NOT APRL_GPU_BACKEND MATCHES "^(NONE|HIP|CUDA)$")
+  message(FATAL_ERROR "Invalid APRL_GPU_BACKEND. Choose NONE, HIP or CUDA.")
+endif()
+target_sources(direct_eb_core PRIVATE src/gpu_control.cpp)
+if(NOT APRL_GPU_BACKEND STREQUAL "NONE")
+  if(CMAKE_VERSION VERSION_LESS 3.21)
+    message(FATAL_ERROR "APRL GPU builds require CMake 3.21 or newer")
+  endif()
+  enable_language(${APRL_GPU_BACKEND})
+  set(aprl_gpu_sources src/gpu_runtime.cu src/gpu_fields.cu src/gpu_reference.cu)
+  set_source_files_properties(${aprl_gpu_sources} PROPERTIES LANGUAGE ${APRL_GPU_BACKEND})
+  add_library(aprl_gpu OBJECT ${aprl_gpu_sources})
+  target_include_directories(aprl_gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(aprl_gpu PRIVATE APRL_HAS_GPU=1)
+  set_target_properties(aprl_gpu PROPERTIES ${APRL_GPU_BACKEND}_STANDARD 14
+    ${APRL_GPU_BACKEND}_STANDARD_REQUIRED ON)
+  if(APRL_GPU_BACKEND STREQUAL "HIP")
+    # Device sources use CMake's native HIP language. Host/MPI consumers only
+    # need the runtime, including on DTK installations with a relocated prefix.
+    find_library(APRL_HIP_RUNTIME NAMES amdhip64 HINTS
+      ${CMAKE_HIP_COMPILER_ROCM_ROOT} ENV ROCM_PATH PATH_SUFFIXES lib hip/lib REQUIRED)
+    target_link_libraries(direct_eb_core PUBLIC ${APRL_HIP_RUNTIME})
+    target_compile_options(aprl_gpu PRIVATE -ffp-contract=off)
+  else()
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(direct_eb_core PUBLIC CUDA::cudart)
+    target_compile_options(aprl_gpu PRIVATE --fmad=false)
+  endif()
+  if(DIRECT_EB_BOUNDS_CHECK)
+    target_compile_definitions(aprl_gpu PRIVATE DIRECT_EB_BOUNDS_CHECK=1)
+  endif()
+  target_sources(direct_eb_core PRIVATE $<TARGET_OBJECTS:aprl_gpu>)
+  target_compile_definitions(direct_eb_core PUBLIC APRL_HAS_GPU=1)
+endif()
+
 target_include_directories(direct_eb_core
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

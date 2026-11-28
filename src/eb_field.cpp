@@ -1,5 +1,9 @@
 #include "eb_field.h"
 #include "compute_threads.h"
+#ifdef APRL_HAS_GPU
+#include "gpu_fields.h"
+#include "gpu_runtime.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -487,6 +491,13 @@ namespace aprl
 
   void EBFieldGrid::advanceMagneticCowan(const EBElectricHaloView& halo)
   {
+#ifdef APRL_HAS_GPU
+    if (gpu::enabled())
+      {
+        gpu::advanceMagneticCowan(*this, halo);
+        return;
+      }
+#endif
     const Double dtdx = geometry_.dt / geometry_.dx;
     const Double dtdy = geometry_.dt / geometry_.dy;
     const Double dtdz = geometry_.dt / geometry_.dz;
@@ -588,6 +599,11 @@ namespace aprl
     const Double curlY = curlScale / geometry_.dy;
     const Double curlZ = curlScale / geometry_.dz;
 
+#ifdef APRL_HAS_GPU
+    if (geometry_.solver == EBMaxwellSolver::CowanZ && gpu::enabled())
+      gpu::advanceAmpere(*this, curlX, curlY, curlZ, currentScale);
+    else
+#endif
 #ifdef APRL_HAS_OPENMP
 #pragma omp parallel if(computeThreadCount() > 1) num_threads(computeThreadCount())
 #endif

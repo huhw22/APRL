@@ -5,6 +5,7 @@
 #include <mpi.h>
 
 #include "config.h"
+#include "gpu_runtime.h"
 #include "compute_threads.h"
 #include "runtime_control.h"
 #include "runtime_util.h"
@@ -27,6 +28,7 @@ int main(int argc, char** argv)
                     std::string(argv[1]) == "-h"))
     {
       std::cout << "APRL " << APRL_VERSION << "\nUsage: aprl <configuration.yaml>\n"
+        "APRL_USE_GPU=1 selects accelerators in a CUDA or HIP build.\n"
         "Particle algorithms (mesh.longitudinal_shape):\n"
         "  linear-binomial3     energy-conserving three-point (default)\n"
         "  quintic-compensated  energy-conserving quintic compensation\n"
@@ -62,6 +64,23 @@ int main(int argc, char** argv)
   const double start = MPI_Wtime();
   try
     {
+      const int useGpu = aprl::gpu::enabled() ? 1 : 0;
+      int requestedRanks = 0, worldSize = 0;
+      MPI_Comm_size(MPI_COMM_WORLD, &worldSize);
+      MPI_Allreduce(&useGpu, &requestedRanks, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      if (requestedRanks != 0 && requestedRanks != worldSize)
+        throw std::runtime_error("APRL_USE_GPU must agree across MPI ranks");
+      if (useGpu)
+        {
+          MPI_Comm local;
+          MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &local);
+          int localRank = 0;
+          MPI_Comm_rank(local, &localRank);
+          MPI_Comm_free(&local);
+          const std::string device = aprl::gpu::configureForRank(localRank);
+          aprl::logRoot(MPI_COMM_WORLD, "GPU selected on rank 0: " + device +
+            "; supports Cowan field updates and open reference potential");
+        }
       aprl::configureComputeThreads(providedThreadLevel);
       aprl::SimulationConfig config =
         aprl::YamlConfigLoader::loadFile(argv[1]);
@@ -95,6 +114,15 @@ int main(int argc, char** argv)
         try
           {
             simulation.solve();
+            if (useGpu)
+              {
+                const unsigned long long localLaunches = aprl::gpu::launchCount();
+                unsigned long long totalLaunches = 0;
+                MPI_Reduce(&localLaunches, &totalLaunches, 1, MPI_UNSIGNED_LONG_LONG,
+                           MPI_SUM, 0, MPI_COMM_WORLD);
+                if (rank == 0)
+                  std::cout << "GPU kernel launches across ranks: " << totalLaunches << std::endl;
+              }
 
             if (rank == 0)
               std::cout << "Elapsed wall time [s]: "
