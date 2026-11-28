@@ -1070,7 +1070,7 @@ const BlockedCowanReferenceReport& BlockedCowanReference::report() const { retur
 void BlockedCowanReference::writeReport(const std::string& path) const {
   const auto& r=impl_->stats;
   std::ostringstream text;
-  text << std::setprecision(17) << "{\n  \"scope\": \"blocked Cowan reference; open-wall potential targets use MPI/OpenMP; deposition and blocked modal solve stay on rank zero; independent singleton readers\",\n"
+  text << std::setprecision(17) << "{\n  \"scope\": \"blocked Cowan reference; open-wall potential targets are distributed over MPI ranks; deposition and blocked modal solve stay on rank zero; independent singleton readers\",\n"
     << "  \"directory\": " << jsonString(impl_->directory) << ",\n"
     << "  \"files\": {\"source\": \"rho.bin\", \"checkpoints\": \"checkpoints.bin\", \"potential\": \"phi.bin\", \"completion\": \"metadata.txt\"},\n"
     << "  \"layout\": \"native-endian double, interior x-fast/y/z; checkpoint cprime,dprime at each block start\",\n"

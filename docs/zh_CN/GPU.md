@@ -1,6 +1,6 @@
 # CUDA 与海光 DTK 的混合推进
 
-此分支从 APRL 2.1.1 的生产入口接入 GPU。设置 `APRL_USE_GPU=1` 后，Cowan 磁场的三分量更新、电场的三分量更新，以及启用 `mesh.moving_window.open_transverse_reference` 时开放边界参考势的直接库仑求和，使用同一套双精度设备核。程序在启动日志记录 0 号进程选中的后端和设备。GPU 构建也可以用 `APRL_USE_GPU=0` 运行 CPU 对照，默认值为 0。
+此分支从 APRL 2.1.1 的生产入口接入 GPU。设置 `APRL_USE_GPU=1` 后，Cowan 磁场的三分量更新、电场的三分量更新，以及启用 `mesh.moving_window.open_transverse_reference` 时开放边界参考势的直接库仑求和，使用同一套双精度设备核。程序在启动日志记录 0 号进程选中的后端和设备，在求解结束时打印各进程实际提交的 GPU 核总次数。GPU 构建也可以用 `APRL_USE_GPU=0` 运行 CPU 对照，默认值为 0。
 
 ## 构建与运行
 
