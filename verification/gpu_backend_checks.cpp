@@ -445,7 +445,7 @@ void checkDeposit(bool budgetTest=false)
   }
 }
 
-void checkLargePotentials()
+void checkLargePotentials(bool tightBudget=false)
 {
   // Odd extents exercise an unpaired final source and a partial target block.
   const std::size_t sourceCount = 65539, targetCount = 257;
@@ -468,7 +468,30 @@ void checkLargePotentials()
   std::vector<double> result(targetCount, std::numeric_limits<double>::quiet_NaN());
   const auto before = gpu::launchCount();
   context->evaluate(targets.data(), targetCount, result.data());
-  require(gpu::launchCount() > before, "No large-source Coulomb kernel launch");
+  const auto launches=gpu::launchCount()-before;
+  require(launches>0, "No large-source Coulomb kernel launch");
+
+  if (tightBudget) {
+    constexpr std::size_t limit=4*1024*1024;
+    require(launches>10,"Limited reference terms did not split the sparse target table");
+    context.reset();
+    // Hold all remaining device bytes except the mandatory source, target
+    // and output arrays. The direct kernel then needs no terms workspace.
+    const auto mandatory=4*sizeof(double)*sourceCount+(sizeof(gpu::ReferencePoint)+sizeof(double))*targetCount;
+    const auto fillerCount=(limit-mandatory)/(4*sizeof(double));
+    require(fillerCount<=sourceCount,"Unexpected reference test geometry");
+    const auto hold=gpu::ReferencePotentials::create(x.data(),y.data(),z.data(),q.data(),fillerCount);
+    context=gpu::ReferencePotentials::create(x.data(),y.data(),z.data(),q.data(),sourceCount);
+    std::vector<double> direct(targetCount);
+    const auto directStart=gpu::launchCount();
+    context->evaluate(targets.data(),targetCount,direct.data());
+    require(gpu::launchCount()==directStart+1,"Tiny remaining reference budget did not select the direct kernel");
+    require(std::memcmp(result.data(),direct.data(),targetCount*sizeof(double))==0,
+            "Budget changed ordered signed Coulomb sums");
+    const auto peak=gpu::resourceUsage().peakAllocated;
+    require(peak<=limit,"Reference exceeded four MiB budget");
+    std::cout<<"Bounded Coulomb tiles launched "<<launches<<" kernels, direct fallback 1, peak array bytes="<<peak<<'\n';
+  }
 
   long double minReference = 0.0L, maxReference = 0.0L, maxError = 0.0L;
   for (std::size_t i = 0; i < targetCount; ++i) {
@@ -615,6 +638,7 @@ int main(int argc,char** argv)
       return 0;
     }
     if (argc==2 && std::string(argv[1])=="--screen-budget") { checkScreenBudget(); return 0; }
+    if (argc==2 && std::string(argv[1])=="--reference-budget") { checkLargePotentials(true); return 0; }
     for (unsigned mask = 0; mask < 4; ++mask) checkFields(mask);
     checkPairedCowan();
     checkGather();

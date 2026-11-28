@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace aprl { namespace gpu {
 namespace {
@@ -78,6 +79,42 @@ struct ReferencePotentials::Storage {
   Buffer<double> x, y, z, q, result, terms;
   Buffer<ReferencePoint> targets;
   std::size_t sourceCount=0;
+
+  void prepareTargets(std::size_t count) {
+    // Later batches may need a larger target table. Its mandatory storage
+    // takes precedence over an optional terms tile cached by this instance.
+    try {
+      targets.resize(count);
+      result.resize(count);
+      return;
+    } catch (const std::length_error&) {
+      if (!terms.capacity()) throw;
+    } catch (const std::bad_alloc&) {
+      if (!terms.capacity()) throw;
+    }
+    terms.clear();
+    targets.resize(count);
+    result.resize(count);
+  }
+
+  unsigned reserveTerms(unsigned columns) {
+    constexpr unsigned maxPairs=32*1024*1024/sizeof(double);
+    const unsigned rows=static_cast<unsigned>(std::min<std::size_t>(sourceCount,maxPairs/columns));
+    const unsigned requested=rows*columns;
+    if (requested<=terms.capacity()) return requested;
+    const auto cached=static_cast<unsigned>(terms.capacity());
+    const auto growth=std::min<std::size_t>(requested-cached,availableDeviceBytes()/sizeof(double));
+    const auto capacity=cached+static_cast<unsigned>(growth);
+    if (capacity<columns) return 0;
+    try {
+      terms.resize(capacity);
+    } catch (const std::length_error&) {
+      return 0;
+    } catch (const std::bad_alloc&) {
+      return 0;
+    }
+    return capacity;
+  }
 };
 
 ReferencePotentials::ReferencePotentials() : storage_(new Storage) {}
@@ -103,27 +140,26 @@ void ReferencePotentials::evaluate(const ReferencePoint* targets,
 {
   if (count==0) return;
   Storage& s=*storage_;
+  s.prepareTargets(count);
   s.targets.upload(targets,count);
-  s.result.resize(count);
   const unsigned threads=128;
-  if (s.sourceCount<8192 || count>=32768) {
+  const unsigned targetTile=static_cast<unsigned>(std::min<std::size_t>(512,count));
+  const unsigned maxTerms=(s.sourceCount>=8192 && count<32768) ? s.reserveTerms(targetTile) : 0;
+  if (!maxTerms) {
     const unsigned blocks=static_cast<unsigned>(
       std::min<std::size_t>(1+(count-1)/threads,65535));
     coulombPotential<<<blocks,threads>>>(s.x.data(),s.y.data(),s.z.data(),s.q.data(),
         s.sourceCount,s.targets.data(),count,s.result.data());
     checkLaunch("open transverse Coulomb potential");
   } else {
-    const unsigned maxTargets=512;
-    const unsigned maxTerms=32*1024*1024/sizeof(double);
     for (std::size_t first=0; first<count;) {
-      const unsigned n=static_cast<unsigned>(std::min<std::size_t>(maxTargets,count-first));
+      const unsigned n=static_cast<unsigned>(std::min<std::size_t>(targetTile,count-first));
       const unsigned sourceLimit=maxTerms/n;
       const unsigned sumBlocks=(n+sumTargets-1)/sumTargets;
       for (std::size_t source=0; source<s.sourceCount;) {
         const unsigned sources=static_cast<unsigned>(std::min<std::size_t>(
               sourceLimit,s.sourceCount-source));
         const unsigned pairs=n*sources;
-        s.terms.resize(pairs);
         const unsigned termBlocks=(pairs+threads-1)/threads;
         coulombTerms<<<termBlocks,threads>>>(s.x.data()+source,s.y.data()+source,
             s.z.data()+source,s.q.data()+source,s.targets.data()+first,n,pairs,s.terms.data());

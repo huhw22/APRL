@@ -981,6 +981,9 @@ if(NOT APRL_GPU_BACKEND STREQUAL "NONE")
   add_test(NAME gpu.screen.budget COMMAND aprl_gpu_backend_checks --screen-budget)
   set_tests_properties(gpu.screen.budget PROPERTIES LABELS "gpu" TIMEOUT 90
     ENVIRONMENT "APRL_GPU_MEMORY_LIMIT_MIB=4")
+  add_test(NAME gpu.reference.budget COMMAND aprl_gpu_backend_checks --reference-budget)
+  set_tests_properties(gpu.reference.budget PROPERTIES LABELS "gpu" TIMEOUT 90
+    ENVIRONMENT "APRL_GPU_MEMORY_LIMIT_MIB=4")
   set_tests_properties(gpu.backend.native PROPERTIES LABELS "gpu" TIMEOUT 90)
   if(MPIEXEC_EXECUTABLE)
     add_executable(aprl_gpu_predictor_checks gpu_predictor_checks.cpp)
