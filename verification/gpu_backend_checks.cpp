@@ -196,6 +196,52 @@ void checkPotentials()
   require(sawPositive && sawNegative, "Coulomb targets must span both signs");
   std::cout << "Signed Coulomb potential maximum normalized error=" << largest << '\n';
 }
+
+void checkLargePotentials()
+{
+  // Odd extents exercise an unpaired final source and a partial target block.
+  const std::size_t sourceCount = 65539, targetCount = 257;
+  std::vector<double> x(sourceCount), y(sourceCount), z(sourceCount), q(sourceCount);
+  for (std::size_t s = 0; s < sourceCount; ++s) {
+    const double sign = (s % 2 == 0) ? 1.0 : -1.0;
+    x[s] = sign + 0.5 * ((s * 67 % 997) / 997.0 - 0.5);
+    y[s] = (s * 71 % 991) / 991.0 - 0.5;
+    z[s] = (s * 79 % 983) / 983.0 - 0.5;
+    q[s] = sign * (0.75 + (s * 83 % 977) / 977.0);
+  }
+  std::vector<gpu::ReferencePoint> targets(targetCount);
+  for (std::size_t i = 0; i < targetCount; ++i)
+    targets[i] = {-2.0 + 4.0*i/(targetCount - 1), 0.8 + 0.001*(i % 19),
+                  -0.2 + 0.007*(i % 43)};
+
+  selectGpu(true);
+  auto context = gpu::ReferencePotentials::create(x.data(), y.data(), z.data(), q.data(), sourceCount);
+  require(static_cast<bool>(context), "GPU large-source potential backend unavailable");
+  std::vector<double> result(targetCount, std::numeric_limits<double>::quiet_NaN());
+  const auto before = gpu::launchCount();
+  context->evaluate(targets.data(), targetCount, result.data());
+  require(gpu::launchCount() > before, "No large-source Coulomb kernel launch");
+
+  long double minReference = 0.0L, maxReference = 0.0L, maxError = 0.0L;
+  for (std::size_t i = 0; i < targetCount; ++i) {
+    require(std::isfinite(result[i]), "Nonfinite large-source Coulomb potential");
+    long double reference = 0.0L;
+    for (std::size_t s = 0; s < sourceCount; ++s) {
+      const long double dx = static_cast<long double>(targets[i].x) - x[s];
+      const long double dy = static_cast<long double>(targets[i].y) - y[s];
+      const long double dz = static_cast<long double>(targets[i].z) - z[s];
+      reference += q[s] / std::sqrt(dx*dx + dy*dy + dz*dz);
+    }
+    minReference = std::min(minReference, reference);
+    maxReference = std::max(maxReference, reference);
+    maxError = std::max(maxError, std::abs(result[i] - reference));
+  }
+  require(minReference < 0.0L && maxReference > 0.0L, "Large-source potentials must span both signs");
+  const long double normalized = maxError / std::max(-minReference, maxReference);
+  std::cout << "Large signed Coulomb potential sources=" << sourceCount << " targets=" << targetCount
+            << " maximum absolute error / reference peak=" << normalized << '\n';
+  require(normalized <= 3e-13L, "Incorrect large-source Coulomb potential");
+}
 } // namespace
 
 int main()
@@ -207,6 +253,7 @@ int main()
     std::cout << aprl::gpu::configureForRank(0) << '\n';
     for (unsigned mask = 0; mask < 4; ++mask) checkFields(mask);
     checkPotentials();
+    checkLargePotentials();
     std::cout << "GPU launches=" << aprl::gpu::launchCount() << '\n';
     return 0;
   } catch (const std::exception& e) {
