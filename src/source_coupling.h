@@ -24,6 +24,11 @@ public:
   void beginTrial();
   void setReplay(bool enabled);
   void exchangeCandidate();
+#ifdef APRL_HAS_GPU
+  // Prefetch full-step fields for local active particles after exchanging
+  // the first candidate. A matching push consumes the prediction.
+  void prepareInitialGather(const std::vector<RelativisticParticleSI>&,Double dt);
+#endif
   void applyCurrentSource(Double sign);
   std::array<Double,4> localResidual(); // force, absolute work defect, work scale, active calls
   void swapElectric();

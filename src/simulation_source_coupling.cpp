@@ -40,7 +40,11 @@ void Simulation::solveConservativeSourceStep() {
  const unsigned maximumIterations=64;
  std::array<Double,maximumIterations> forceHistory{},workHistory{};
  try {
-  for(unsigned n=0;n<maximumIterations;++n){if(n)coupling.applyCurrentSource(1.);fields_->clearCurrent();restore();coupling.beginTrial();coupling.exchangeCandidate();pushDepositAndMigrate();coupling.completeCurrent();
+  for(unsigned n=0;n<maximumIterations;++n){if(n)coupling.applyCurrentSource(1.);fields_->clearCurrent();restore();coupling.beginTrial();coupling.exchangeCandidate();
+#ifdef APRL_HAS_GPU
+   if(!n)coupling.prepareInitialGather(particles_,fields_->geometry().dt);
+#endif
+   pushDepositAndMigrate();coupling.completeCurrent();
    if(config_.mesh.movingWindow.referenceSurfaceCurrent){applyMovingTransverseReferenceCurrent();finishMovingTransverseReferenceCurrent();}
    halo_->sumSharedTangentialCurrent(*fields_);coupling.applyCurrentSource(-1.);coupling.exchangeCandidate();
    const Double residualStart=performanceNow();const auto r=coupling.localResidual();performanceSeconds_[CouplingResidualStage]+=performanceNow()-residualStart;const Double local[3]={r[1],r[2],r[3]};Double total[3]={};

@@ -1,11 +1,17 @@
 #include "eb_cpml.h"
 #include "gpu_reference.h"
+#include "finite_radiation_screen.h"
 #include "gpu_runtime.h"
+#include "gpu_gather.h"
+#include "gpu_deposit.h"
+#include "longitudinal_shape.h"
+#include "source_coupling_math.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -159,6 +165,67 @@ void checkFields(unsigned haloMask)
   std::cout << " CPML_history=" << historyError << '\n';
 }
 
+void checkGather()
+{
+  using namespace source_coupling_math;
+  const EBGridGeometry geometry(18,17,19,.125,.25,.5,.03/SI::c);
+  EBFieldGrid grid(geometry);
+  auto lattices=fields(grid);
+  for (unsigned a=0;a<6;++a) seed(*lattices[a],1.19*a,1./(1.+a));
+  Electric old=copyElectric(grid);
+  for (unsigned a=0;a<3;++a) seed(old[a],.57*a-1.1,.67);
+
+  Vec origin;
+  origin[0]=-.5; origin[1]=-1.; origin[2]=2.;
+  const double h[3]={geometry.dx,geometry.dy,geometry.dz};
+  const std::size_t count=1027;
+  std::vector<gpu::GatherChord> chords(count);
+  std::vector<gpu::GatherFields> reference(count),observed(count);
+  const NativeHalo halo;
+  for (std::size_t n=0;n<count;++n) {
+    auto& q=chords[n];
+    Vec begin(0.),end(0.),middle(0.);
+    for (int d=0;d<3;++d) {
+      const double cell=4.+((n/(d+1)+d)%7);
+      // Include zero motion, opposite signs, grazing a cell face and
+      // coincident versus distinct crossing times in different dimensions.
+      const double fraction=n%5==0 ? .5 : ((n*(d+7))%32)/32.;
+      const double delta=n%5==0 ? .875 : (static_cast<int>((n*(d+3))%33)-16)/16.;
+      begin[d]=origin[d]+h[d]*(cell+fraction);
+      end[d]=begin[d]+h[d]*delta;
+      middle[d]=.5*(begin[d]+end[d]);
+      q.start[d]=(begin[d]-origin[d])/h[d];
+      q.delta[d]=(end[d]-begin[d])/h[d];
+      q.middle[d]=(middle[d]-origin[d])/h[d];
+    }
+    auto& expected=reference[n];
+    longitudinal_shape::weights(geometry,origin,begin,end,
+      [&](unsigned a,long long i,long long j,long long k,double w) {
+        expected.electric[a]+=.5*w*((*lattices[a])(i,j,k)+old[a](i,j,k));
+      },longitudinal_shape::Shape::LinearBinomial3,true);
+    const Vec b=binomialXZMagneticSample(grid,origin,middle,halo);
+    for (int a=0;a<3;++a) expected.magnetic[a]=b[a];
+  }
+  const gpu::GatherBox box={{1,1,1},{14,13,15}};
+  const auto before=gpu::launchCount();
+  require(gpu::gatherBinomialXZ(grid,old.data(),box,chords.data(),observed.data(),count),
+          "Interior chord gather was skipped");
+  require(gpu::launchCount()>before,"Interior chord gather did not launch a kernel");
+  double peak=0.;
+  std::size_t exact=0;
+  for (std::size_t n=0;n<count;++n) {
+    for (unsigned a=0;a<3;++a) {
+      const double de=std::abs(reference[n].electric[a]-observed[n].electric[a]);
+      const double db=std::abs(reference[n].magnetic[a]-observed[n].magnetic[a]);
+      require(de<=2e-14 && db<=2e-14,"Incorrect signed binomial gather");
+      peak=std::max(peak,std::max(de,db));
+      exact+=(de==0.)+(db==0.);
+    }
+  }
+  std::cout<<"Binomial gather chords="<<count<<" exact components="<<exact
+           <<"/"<<6*count<<" maximum absolute error="<<peak<<'\n';
+}
+
 void checkPotentials()
 {
   const double x[] = {-1.11, 0.77, -0.62, 0.11}, y[] = {0.15, -0.5, 0.77, 0.43};
@@ -195,6 +262,83 @@ void checkPotentials()
   }
   require(sawPositive && sawNegative, "Coulomb targets must span both signs");
   std::cout << "Signed Coulomb potential maximum normalized error=" << largest << '\n';
+}
+
+void checkDeposit()
+{
+  using Vec = FieldVector<Double>;
+  constexpr int nx=12, ny=11, nz=10, depth=3;
+  const EBGridGeometry geometry(nx,ny,nz,0.6,1.3,0.25,0.035);
+  Vec origin; origin[0]=0.18; origin[1]=-0.11; origin[2]=0.52;
+  for (unsigned mask=0; mask<5; ++mask) {
+    const bool lower=(mask&1)!=0, upper=(mask&2)!=0;
+    std::array<std::vector<double>,3> native[3], actual[3];
+    gpu::DepositComponent current[3];
+    for (int a=0;a<3;++a) {
+      const int width=nx+(a!=0), height=ny+(a!=1), planes=nz+(a!=2);
+      for (int region=0;region<3;++region) {
+        auto& values=native[a][region];
+        values.resize(width*height*(region==0?planes:depth));
+        for (std::size_t i=0;i<values.size();++i)
+          values[i]=static_cast<double>(static_cast<int>(i%37)-18)/71.;
+        for (std::size_t i=0;i<values.size();i+=29) values[i]=-0.0;
+        actual[a][region]=values;
+      }
+      current[a]={actual[a][0].data(),actual[a][1].data(),actual[a][2].data(),
+                  width,height,planes};
+    }
+
+    std::vector<gpu::DepositSegment> batch;
+    for (unsigned n=0;n<2049;++n) {
+      const double f=(n%29)/31.;
+      const double cx=mask==4?5.+0.5*f:((n%13==0)?0.0:((n%17==0)?nx:5.+0.5*f));
+      const double cy=mask==4?4.+0.3*f:((n%19==0)?ny:4.+0.3*f);
+      const double cz=mask==4?3.+f:((n%11==0)?nz+0.2:((n%7==0)?-0.45:3.+f));
+      Vec a,b;
+      a[0]=origin[0]+geometry.dx*cx; a[1]=origin[1]+geometry.dy*cy;
+      a[2]=origin[2]+geometry.dz*cz;
+      b[0]=a[0]+(cx==nx?-0.25:(n%5==0?0.:0.38))*geometry.dx;
+      b[1]=a[1]+(cy==ny?-0.35:0.21)*geometry.dy;
+      b[2]=a[2]+(n%3==0?-0.82:0.71)*geometry.dz;
+      const double charge=(n%2==0?1.:-1.)*(1.+f);
+      gpu::DepositSegment seg;
+      for (int d=0;d<3;++d)
+        seg.scale[d]=charge*(b[d]-a[d])/(geometry.dx*geometry.dy*geometry.dz*geometry.dt);
+      double cuts[64];
+      const unsigned nCuts=longitudinal_shape::orbitCuts(geometry,origin,a,b,seg.start,seg.delta,cuts);
+      for (unsigned s=1;s<nCuts;++s) if (cuts[s]>cuts[s-1]) {
+        seg.first=cuts[s-1]; seg.last=cuts[s];
+        const double mid=(seg.first+seg.last)*0.5;
+        for (int d=0;d<3;++d) seg.cell[d]=static_cast<int>(std::floor(seg.start[d]+mid*seg.delta[d]));
+        if (seg.cell[0]==nx) --seg.cell[0];
+        if (seg.cell[1]==ny) --seg.cell[1];
+        batch.push_back(seg);
+      }
+
+      longitudinal_shape::weights(geometry,origin,a,b,[&](unsigned d,long long x,
+          long long y,long long z,double weight) {
+        const auto& c=current[d];
+        if (seg.scale[d]==0. || x<0 || x>=c.nx) return;
+        require(y>=0 && y<c.ny,"Deposit fixture y outside native grid");
+        int region=0;
+        if (z<0) { if (!lower) return; region=1; z+=depth; }
+        else if (z>=c.nz) { if (!upper) return; region=2; z-=c.nz; }
+        native[d][region].at((z*c.ny+y)*c.nx+x)+=seg.scale[d]*weight;
+      },longitudinal_shape::Shape::LinearBinomial3,true);
+    }
+    selectGpu(true);
+    const auto before=gpu::launchCount();
+    const std::size_t split=batch.size()/3;
+    gpu::depositBinomialXZ(batch.data(),split,current,nx,ny,depth,lower,upper);
+    gpu::depositBinomialXZ(batch.data()+split,batch.size()-split,current,nx,ny,depth,lower,upper);
+    require(gpu::launchCount()>before,"No batched shaped current kernel launch");
+    for (unsigned a=0;a<3;++a) for (unsigned region=0;region<3;++region)
+      require(std::memcmp(native[a][region].data(),actual[a][region].data(),
+                          native[a][region].size()*sizeof(double))==0,
+              "Ordered shaped current differs from native face sum");
+    std::cout << "Ordered shaped current collar mask=" << mask << " segments="
+              << batch.size() << " signed face current matches CPU" << '\n';
+  }
 }
 
 void checkLargePotentials()
@@ -242,6 +386,48 @@ void checkLargePotentials()
             << " maximum absolute error / reference peak=" << normalized << '\n';
   require(normalized <= 3e-13L, "Incorrect large-source Coulomb potential");
 }
+void checkScreenClock()
+{
+  RadiationScreenSpec spec;
+  spec.nx=7; spec.ny=5; spec.dx=2.e-7; spec.dy=3.e-7;
+  spec.x0=-3*spec.dx; spec.y0=-2*spec.dy; spec.z=1.e-4;
+  spec.timeStep=1.e-15; spec.nt=48;
+  spec.timeStart=spec.z/299792458.;
+  std::vector<RadiationSegment> path;
+  for (int i=0;i<2050;++i) {
+    RadiationSegment s{};
+    const double displacement=(i%5)*1.e-8;
+    s.x0={{displacement,-displacement,0.}};
+    s.x1={{displacement,-displacement,0.}};
+    s.t0=spec.timeStep*((i%115)/2.-4.);
+    // Include clipped hits at either end, repeated single-bin and multi-bin hits.
+    s.t1=s.t0+spec.timeStep*(i%3==0 ? 4.2 : .12);
+    s.u0={{0.,0.,1200.}};
+    s.u1={{.0001*(i%7+1),-.0002,1200.}};
+    s.charge=i%2 ? 1.e-19 : -8.e-20;
+    path.push_back(s);
+  }
+  selectGpu(false);
+  FiniteRadiationScreen reference(spec); reference.accumulate(path); reference.accumulate(path);
+  selectGpu(true);
+  FiniteRadiationScreen onCard(spec); onCard.accumulate(path); onCard.accumulate(path);
+  const auto& out=onCard.timeField();
+  require(out==reference.timeField(),"Signed radiation field or arrival clock changed");
+  require(std::any_of(out.begin(),out.end(),[](double x){return x!=0.;}),"Empty radiation screen check");
+  auto extreme=path[0];
+  extreme.x0[0]=-1.e200;
+  extreme.x1[0]=1.e200;
+  for (bool device : {false,true}) {
+    selectGpu(device);
+    FiniteRadiationScreen check(spec);
+    bool rejected=false;
+    try { check.accumulate({extreme}); }
+    catch (const std::domain_error&) { rejected=true; }
+    require(rejected,"Nonfinite screen arrival was accepted");
+  }
+  std::cout<<"Radiation clock reference matches in "<<out.size()<<" signed components\n";
+}
+
 } // namespace
 
 int main()
@@ -252,8 +438,11 @@ int main()
     require(aprl::gpu::enabled(), "Device execution was not enabled");
     std::cout << aprl::gpu::configureForRank(0) << '\n';
     for (unsigned mask = 0; mask < 4; ++mask) checkFields(mask);
+    checkGather();
+    checkDeposit();
     checkPotentials();
     checkLargePotentials();
+    checkScreenClock();
     std::cout << "GPU launches=" << aprl::gpu::launchCount() << '\n';
     return 0;
   } catch (const std::exception& e) {

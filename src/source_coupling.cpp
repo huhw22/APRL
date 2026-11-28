@@ -4,6 +4,10 @@
 #include "longitudinal_shape.h"
 #include "particle_momentum_probe.h"
 #include "particle_force_probe.h"
+#ifdef APRL_HAS_GPU
+#include "gpu_gather.h"
+#include "gpu_runtime.h"
+#endif
 #include <fstream>
 #include <exception>
 #include <iomanip>
@@ -20,6 +24,15 @@ struct ConservativeSourceCoupling::Impl {
  struct Constraint {Vec begin,end;Double charge;bool carrier;};
  bool quintic=false,linearNotch=false,linearBinomial3=false,transverseXBinomial3=false,compact=false,oneWay=false;std::unique_ptr<longitudinal_shape::Current> shapedCurrent;
  bool wide()const{return quintic||linearNotch||linearBinomial3;}
+#ifdef APRL_HAS_GPU
+ // Scratch capacities survive fixed-point iterations and moving-window steps.
+ std::vector<gpu::GatherChord> gatherChords;
+ std::vector<std::size_t> gatherSlots;
+ std::vector<gpu::GatherFields> gatherResults;
+ std::vector<unsigned char> onDevice;
+ bool predictorValid=false;
+ void gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt);
+#endif
  // Two layers cover exact nonzero F3 support. Retain one more native layer
  // for IEEE world/local normalization and exact-zero interpolation corners.
  unsigned depth()const{return linearBinomial3&&compact?3:8;}
@@ -68,7 +81,11 @@ ConservativeSourceCoupling::ConservativeSourceCoupling(MPI_Comm c,const std::str
 }
 ConservativeSourceCoupling::~ConservativeSourceCoupling()=default;
 void ConservativeSourceCoupling::reconfigurePartition(){auto& s=*impl_;s.shapedCurrent.reset();s.fields=nullptr;s.index.clear();s.slots.clear();s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();}
-void ConservativeSourceCoupling::begin(EBFieldGrid& f,const Vec& origin,const std::vector<RelativisticParticleSI>& p,unsigned cx,unsigned cy){auto& s=*impl_;s.cx=cx;s.cy=cy;s.fields=&f;s.origin=origin;s.old[0]=f.ex();s.old[1]=f.ey();s.old[2]=f.ez();s.oldHalo.exchange(f,s.comm,false,s.wide()?s.depth():1);if(s.wide()&&!s.shapedCurrent)s.shapedCurrent.reset(new longitudinal_shape::Current(f,s.comm,s.shape(),s.depth(),s.transverseXBinomial3));s.magneticHalo.exchange(f,s.comm,true,(s.linearNotch||s.linearBinomial3)?s.depth():1);s.index.clear();s.slots.clear();s.slots.reserve(p.size()+32);for(const auto& q:p){s.index.emplace(q.id,s.slots.size());s.slots.emplace_back();}s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();s.trialPushes=s.committedPushes=0;s.replay=false;}
+void ConservativeSourceCoupling::begin(EBFieldGrid& f,const Vec& origin,const std::vector<RelativisticParticleSI>& p,unsigned cx,unsigned cy){auto& s=*impl_;s.cx=cx;s.cy=cy;s.fields=&f;s.origin=origin;s.old[0]=f.ex();s.old[1]=f.ey();s.old[2]=f.ez();s.oldHalo.exchange(f,s.comm,false,s.wide()?s.depth():1);if(s.wide()&&!s.shapedCurrent)s.shapedCurrent.reset(new longitudinal_shape::Current(f,s.comm,s.shape(),s.depth(),s.transverseXBinomial3,true));s.magneticHalo.exchange(f,s.comm,true,(s.linearNotch||s.linearBinomial3)?s.depth():1);s.index.clear();s.slots.clear();s.slots.reserve(p.size()+32);for(const auto& q:p){s.index.emplace(q.id,s.slots.size());s.slots.emplace_back();}s.constraints.clear();s.activeSegments.clear();s.longitudinalHandoffs.clear();s.trialPushes=s.committedPushes=0;s.replay=false;
+#ifdef APRL_HAS_GPU
+ s.predictorValid=false;
+#endif
+}
 longitudinal_shape::Current* ConservativeSourceCoupling::longitudinalCurrent(){return impl_->shapedCurrent.get();}
 void ConservativeSourceCoupling::depositFrozenSourceSupport(const Vec& begin,const Vec& end,Double charge,bool recordWork){
  auto& s=*impl_;
@@ -79,7 +96,18 @@ void ConservativeSourceCoupling::depositFrozenSourceSupport(const Vec& begin,con
 void ConservativeSourceCoupling::completeCurrent(){if(impl_->shapedCurrent)impl_->shapedCurrent->complete();}
 void ConservativeSourceCoupling::beginTrial(){if(impl_->shapedCurrent)impl_->shapedCurrent->clear();for(auto& q:impl_->slots)q.seen=false;}
 void ConservativeSourceCoupling::setReplay(bool enabled){impl_->replay=enabled;if(enabled&&impl_->shapedCurrent)impl_->shapedCurrent->clear();}
-void ConservativeSourceCoupling::exchangeCandidate(){impl_->newHalo.exchange(*impl_->fields,impl_->comm,false,impl_->wide()?impl_->depth():1);}
+void ConservativeSourceCoupling::exchangeCandidate(){
+ auto& s=*impl_;
+ s.newHalo.exchange(*s.fields,s.comm,false,s.wide()?s.depth():1);
+#ifdef APRL_HAS_GPU
+ s.predictorValid=false;
+#endif
+}
+#ifdef APRL_HAS_GPU
+void ConservativeSourceCoupling::prepareInitialGather(const std::vector<RelativisticParticleSI>& initial,double dt) {
+ impl_->gatherInterior(&initial,dt);
+}
+#endif
 void ConservativeSourceCoupling::swapElectric(){auto& s=*impl_;using std::swap;swap(s.fields->ex(),s.old[0]);swap(s.fields->ey(),s.old[1]);swap(s.fields->ez(),s.old[2]);}
 void ConservativeSourceCoupling::applyCurrentSource(Double sign){auto& s=*impl_;auto& f=*s.fields;const auto& g=f.geometry();YeeComponent* e[3]={&f.ex(),&f.ey(),&f.ez()};const YeeComponent* j[3]={&f.jx(),&f.jy(),&f.jz()};
  for(unsigned a=0;a<3;++a){auto* dst=e[a]->data();const auto* current=j[a]->data();const auto nx=e[a]->nx(),ny=e[a]->ny(),nz=e[a]->nz();
@@ -87,10 +115,29 @@ void ConservativeSourceCoupling::applyCurrentSource(Double sign){auto& s=*impl_;
   for(std::size_t k=0;k<nz;++k)for(std::size_t y=0;y<ny;++y)for(std::size_t x=0;x<nx;++x){const bool applied=a==0?(y>0&&y<g.ny&&!(k==0&&s.rank==0)&&!(k==g.nz&&s.rank+1==s.size)):(a==1?(x>0&&x<g.nx&&!(k==0&&s.rank==0)&&!(k==g.nz&&s.rank+1==s.size)):(x>0&&x<g.nx&&y>0&&y<g.ny));if(applied){const auto n=(k*ny+y)*nx+x;if(current[n]!=0.)dst[n]+=sign*g.dt/SI::epsilon0*current[n];}}
  }
 }
+static Vec predictedPosition(const RelativisticParticleSI& p,Double dt) {
+ Vec end=p.position;
+ const Double gamma=BoostFrameTransform::gammaFromProperVelocity(p.properVelocity);
+ end.pmv(dt*SI::c/gamma,p.properVelocity);
+ return end;
+}
 void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt,unsigned steps,Double* prescribed,BorisWork* work,ParticleSubstepObserver* observer){auto& s=*impl_;auto& q=s.slot(p);
  if(s.replay){if(!q.seen||q.time!=time||q.dt!=dt||q.states.size()!=steps+1)throw std::logic_error("Missing converged particle replay");for(unsigned a=0;a<3;++a)if(q.first.position[a]!=p.position[a]||q.first.properVelocity[a]!=p.properVelocity[a])throw std::logic_error("Release state changed during coupled replay");}
  else {
-  if(!q.initialized){q.guess=p.position;const Double gamma=BoostFrameTransform::gammaFromProperVelocity(p.properVelocity);q.guess.pmv(dt*SI::c/gamma,p.properVelocity);q.initialized=true;}
+  if(!q.initialized){
+#ifdef APRL_HAS_GPU
+   if(s.predictorValid) {
+    const auto i=static_cast<std::size_t>(&q-s.slots.data());
+    bool match=i<s.onDevice.size() && s.onDevice[i] && q.dt==dt;
+    for(unsigned d=0;match && d<3;++d)
+     match=q.first.position[d]==p.position[d] &&
+           q.first.properVelocity[d]==p.properVelocity[d];
+    q.nextReady=match;
+   }
+#endif
+   q.guess=q.nextReady ? q.last.position : predictedPosition(p,dt);
+   q.initialized=true;
+  }
   q.first=p;q.time=time;q.dt=dt;q.seen=true;++q.pushes;
   if(s.oneWay){q.usedE=Vec(0.);q.usedB=Vec(0.);}
   else if(q.nextReady){q.usedE=q.nextE;q.usedB=q.nextB;}
@@ -102,10 +149,93 @@ void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSou
  }
  if(s.replay){q.replayed=true;p=q.last;for(unsigned n=0;n<steps;++n){if(work)work->add(q.works[n]);if(prescribed)*prescribed+=static_cast<Double>(q.works[n].prescribedWork);if(observer)observer->observe(q.states[n],q.states[n+1],time+n*(dt/steps),time+(n+1)*(dt/steps),&q.works[n]);}if(ParticleMomentumProbe::selected(time))ParticleMomentumProbe::record(q.first,p,q.usedE,q.usedB,time,dt);if(ParticleForceProbe::selected(q.first.sourceId))ParticleForceProbe::record(s.completedStep+1,s.rank,q.first,p,q.usedE,q.usedB,time,dt,steps,q.states,q.works,sources,frame);}
 }
+#ifdef APRL_HAS_GPU
+void ConservativeSourceCoupling::Impl::gatherInterior(const std::vector<RelativisticParticleSI>* initial,double dt) {
+  predictorValid=false;
+  onDevice.clear();
+  if (oneWay || !transverseXBinomial3 || slots.size()<128 || !gpu::enabled()) return;
+  const auto& g=fields->geometry();
+  const double spacing[3]={g.dx,g.dy,g.dz};
+  const std::size_t cells[3]={g.nx,g.ny,g.nz};
+  const int limit=std::numeric_limits<int>::max();
+  if (g.nx>=limit || g.ny>=limit || g.nz>=limit) return;
+  gpu::GatherBox box={{limit,limit,limit},{-1,-1,-1}};
+  gatherChords.clear();
+  gatherSlots.clear();
+  const auto count=initial ? initial->size() : slots.size();
+  for (std::size_t n=0;n<count;++n) {
+    std::size_t indexInSlots=n;
+    if (initial) {
+      const auto& p=(*initial)[n];
+      if (p.frozen) continue;
+      const auto found=index.find(p.id);
+      if (found==index.end() || slots[found->second].initialized) continue;
+      indexInSlots=found->second;
+      auto& slot=slots[indexInSlots];
+      slot.first.position=p.position;
+      slot.first.properVelocity=p.properVelocity;
+      slot.last.position=predictedPosition(p,dt);
+      slot.dt=dt;
+    } else if (!slots[n].seen) continue;
+    const auto& slot=slots[indexInSlots];
+    gpu::GatherChord chord;
+    int first[3],last[3];
+    bool interior=true;
+    for (int d=0;d<3;++d) {
+      const double a=slot.first.position[d], b=slot.last.position[d];
+      const double x=(a-origin[d])/spacing[d], v=(b-a)/spacing[d];
+      const double middle=((a+b)*.5-origin[d])/spacing[d];
+      // Keep the host clipping, end continuation, and exchanged collars
+      // whenever any visited native value might lie outside the slab. Check
+      // the independently rounded magnetic midpoint at both Yee staggers.
+      if (!std::isfinite(x) || !std::isfinite(middle) || !(std::abs(v)<=1.)) {
+        interior=false; break;
+      }
+      const bool smooth=(d!=1);
+      const double low=std::floor(std::min(std::min(x,x+v),middle-.5))-(smooth?1:0);
+      const double high=std::floor(std::max(std::max(x,x+v),middle))+(smooth?2:1);
+      if (low<0. || high>=static_cast<double>(cells[d])) {interior=false; break;}
+      chord.start[d]=x; chord.delta[d]=v; chord.middle[d]=middle;
+      first[d]=static_cast<int>(low); last[d]=static_cast<int>(high);
+    }
+    if (!interior) continue;
+    for (int d=0;d<3;++d) {
+      box.first[d]=std::min(box.first[d],first[d]);
+      box.last[d]=std::max(box.last[d],last[d]);
+    }
+    gatherChords.push_back(chord);
+    gatherSlots.push_back(indexInSlots);
+  }
+  if (gatherChords.size()<128) return;
+  gatherResults.resize(gatherChords.size());
+  if (!gpu::gatherBinomialXZ(*fields,old.data(),box,gatherChords.data(),
+                             gatherResults.data(),gatherChords.size())) return;
+  onDevice.assign(slots.size(),0);
+  for (std::size_t n=0;n<gatherSlots.size();++n) {
+    auto& slot=slots[gatherSlots[n]];
+    for (int d=0;d<3;++d) {
+      slot.nextE[d]=gatherResults[n].electric[d];
+      slot.nextB[d]=gatherResults[n].magnetic[d];
+    }
+    // A prediction becomes ready only when the actual pusher supplies the
+    // same starting point, time increment and complete predicted chord.
+    slot.nextReady=!initial;
+    onDevice[gatherSlots[n]]=1;
+  }
+  predictorValid=(initial!=nullptr);
+}
+#endif
 std::array<Double,4> ConservativeSourceCoupling::localResidual() {
   auto& s = *impl_;
   Double force = 0., defect = 0., scale = 0., calls = 0.;
-  const auto gather = [&](Impl::Slot& slot) {
+#ifdef APRL_HAS_GPU
+  s.gatherInterior(nullptr,0.);
+#endif
+  const auto gather = [&](std::size_t i) {
+#ifdef APRL_HAS_GPU
+    if (!s.onDevice.empty() && s.onDevice[i]) return;
+#endif
+    auto& slot=s.slots[i];
     slot.nextE = s.electric(slot.first.position, slot.last.position);
     slot.nextB = s.magnetic(slot.first.position, slot.last.position);
     slot.nextReady = true;
@@ -133,7 +263,7 @@ std::array<Double,4> ConservativeSourceCoupling::localResidual() {
     for (std::size_t i = 0; i < s.slots.size(); ++i) {
       if (!s.slots[i].seen) continue;
       try {
-        gather(s.slots[i]);
+        gather(i);
       } catch (...) {
 #ifdef APRL_HAS_OPENMP
 #pragma omp critical(aprl_residual_gather_error)
@@ -148,11 +278,12 @@ std::array<Double,4> ConservativeSourceCoupling::localResidual() {
     }
     if (gatherError) std::rethrow_exception(gatherError);
   }
-  for (auto& slot : s.slots) {
+  for (std::size_t i=0;i<s.slots.size();++i) {
+    const auto& slot=s.slots[i];
     if (!slot.seen) continue;
     calls += 1;
     if (s.oneWay) continue;
-    if (!parallel) gather(slot);
+    if (!parallel) gather(i);
     accumulate(slot);
   }
   return {{force, defect, scale, calls}};

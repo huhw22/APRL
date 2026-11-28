@@ -969,4 +969,13 @@ if(NOT APRL_GPU_BACKEND STREQUAL "NONE")
   target_link_libraries(aprl_gpu_backend_checks PRIVATE direct_eb_core)
   add_test(NAME gpu.backend.native COMMAND aprl_gpu_backend_checks)
   set_tests_properties(gpu.backend.native PROPERTIES LABELS "gpu" TIMEOUT 90)
+  if(MPIEXEC_EXECUTABLE)
+    add_executable(aprl_gpu_predictor_checks gpu_predictor_checks.cpp)
+    target_link_libraries(aprl_gpu_predictor_checks PRIVATE direct_eb_core)
+    add_test(NAME gpu.predictor.two_ranks
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}
+              $<TARGET_FILE:aprl_gpu_predictor_checks> ${MPIEXEC_POSTFLAGS}
+              ${CMAKE_CURRENT_BINARY_DIR}/gpu-predictor-check)
+    set_tests_properties(gpu.predictor.two_ranks PROPERTIES LABELS "gpu" TIMEOUT 90 PROCESSORS 2)
+  endif()
 endif()
