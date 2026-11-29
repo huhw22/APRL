@@ -1,31 +1,17 @@
 #include "finite_radiation_screen.h"
+#include "radiation_ray.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace aprl
 {
   namespace
   {
-    typedef std::array<double,3> Vec;
-    // Same SI constants as the field solver. The analysis kernel can also
-    // be built by itself without linking a Maxwell grid or MPI.
-    constexpr double c=299792458., epsilon0=8.8541878128e-12;
-    constexpr double pi=3.14159265358979323846;
-    constexpr double lwScale=1./(4.*pi*epsilon0*c);
-
-    double dot(const Vec& a,const Vec& b)
-    {
-      return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-    }
-
-    Vec cross(const Vec& a,const Vec& b)
-    {
-      return {{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],
-               a[0]*b[1]-a[1]*b[0]}};
-    }
+    using radiation::Source;
 
     std::size_t product(std::size_t a,std::size_t b)
     {
@@ -34,40 +20,9 @@ namespace aprl
       return a*b;
     }
 
-    struct Source
-    {
-      const RadiationSegment* segment;
-      Vec midpoint,du,meanBeta;
-      double gamma0,gamma1;
-      long double binBase0, binBase1;
-    };
-
     long double baseTime(long double t,double dz,double origin)
     {
-      return (t-origin)+static_cast<long double>(std::abs(dz))/c;
-    }
-
-    // R = |dz| + transverse^2/(R+|dz|). Keeping the small transverse delay
-    // separate avoids subtracting two nearly equal forward path lengths.
-    double transverseDelay(double transverse2,double distance,double dz)
-    {
-      return transverse2/((distance+std::abs(dz))*c);
-    }
-
-    long double binArrival(const Vec& source,double x,double y,double z,long double base)
-    {
-      double dx=x-source[0], dy=y-source[1], dz=z-source[2];
-      double transverse2=dx*dx+dy*dy;
-      const double distance=std::sqrt(transverse2+dz*dz);
-      if (distance==0.) return base;
-      return base+transverseDelay(transverse2,distance,dz);
-    }
-
-    double inverseDenominator(double gamma,double projection,const Vec& nCrossU)
-    {
-      // 1/(gamma-n.u) using gamma^2-|u|^2=1 even when beta rounds to one.
-      return projection>=0. ? (gamma+projection)/(1.+dot(nCrossU,nCrossU))
-                            : 1./(gamma-projection);
+      return (t-origin)+static_cast<long double>(std::abs(dz))/radiation::c;
     }
 
     void addTimeBins(double* output,const RadiationScreenSpec& spec,
@@ -121,6 +76,12 @@ namespace aprl
     timeField_.resize(product(product(pixels,spec.nt),6));
   }
 
+
+  const std::vector<double>& FiniteRadiationScreen::timeField() const
+  {
+    return timeField_;
+  }
+
   std::vector<double> FiniteRadiationScreen::releaseTimeField()
   {
     released_=true;
@@ -140,6 +101,8 @@ namespace aprl
     if (released_) throw std::logic_error("Finite radiation screen already finalized");
     std::vector<Source> sources;
     sources.reserve(segments.size());
+    std::vector<radiation::Clock> clocks;
+    clocks.reserve(segments.size());
     for (const auto& segment:segments)
       {
         if (!std::isfinite(segment.t0) || !std::isfinite(segment.t1) ||
@@ -153,20 +116,27 @@ namespace aprl
         if (segment.t1==segment.t0)
           throw std::invalid_argument("Accelerated radiation segment has zero lab duration");
         Source s;
-        s.segment=&segment;
+        s.charge=segment.charge;
         for (unsigned i=0;i<3;++i)
           {
-            s.midpoint[i]=.5*segment.x0[i]+.5*segment.x1[i];
-            s.du[i]=segment.u1[i]-segment.u0[i];
+            s.x0.v[i]=segment.x0[i]; s.x1.v[i]=segment.x1[i];
+            s.u0.v[i]=segment.u0[i]; s.u1.v[i]=segment.u1[i];
+            s.midpoint.v[i]=.5*segment.x0[i]+.5*segment.x1[i];
+            s.du.v[i]=segment.u1[i]-segment.u0[i];
           }
-        s.gamma0=std::sqrt(1.+dot(segment.u0,segment.u0));
-        s.gamma1=std::sqrt(1.+dot(segment.u1,segment.u1));
+        s.gamma0=std::sqrt(1.+radiation::dot(s.u0,s.u0));
+        s.gamma1=std::sqrt(1.+radiation::dot(s.u1,s.u1));
         if (!std::isfinite(s.gamma0) || !std::isfinite(s.gamma1))
           throw std::invalid_argument("Proper velocity outside the radiation kernel's numeric range");
         for (unsigned i=0;i<3;++i)
-          s.meanBeta[i]=(segment.u0[i]+segment.u1[i])/(s.gamma0+s.gamma1);
-        s.binBase0=baseTime(segment.t0,spec_.z-segment.x0[2],spec_.timeStart);
-        s.binBase1=baseTime(segment.t1,spec_.z-segment.x1[2],spec_.timeStart);
+          s.meanBeta.v[i]=(segment.u0[i]+segment.u1[i])/(s.gamma0+s.gamma1);
+        radiation::Clock clock={baseTime(segment.t0,spec_.z-segment.x0[2],spec_.timeStart),
+                                baseTime(segment.t1,spec_.z-segment.x1[2],spec_.timeStart)};
+        clocks.push_back(clock);
+        s.base0=static_cast<double>(clock.base0);
+        s.base1=static_cast<double>(clock.base1);
+        s.tail0=static_cast<double>(clock.base0-s.base0);
+        s.tail1=static_cast<double>(clock.base1-s.base1);
         sources.push_back(s);
       }
     if (sources.empty()) return;
@@ -178,43 +148,20 @@ namespace aprl
       {
         const double x=spec_.x0+(p%spec_.nx)*spec_.dx;
         const double y=spec_.y0+(p/spec_.nx)*spec_.dy;
-        for (const Source& s:sources)
+        for (std::size_t i=0; i<sources.size(); ++i)
           {
-            const auto& seg=*s.segment;
-            Vec n={{x-s.midpoint[0],y-s.midpoint[1],spec_.z-s.midpoint[2]}};
-            const double transverse2=n[0]*n[0]+n[1]*n[1], dz=n[2];
-            const double distance=std::sqrt(transverse2+dz*dz);
-            if (!(distance>0.) || !std::isfinite(distance))
-              { invalid|=1; continue; }
-            for (auto& component:n) component/=distance;
-            const Vec cross0=cross(n,seg.u0), cross1=cross(n,seg.u1);
-            const double inv0=inverseDenominator(s.gamma0,dot(n,seg.u0),cross0);
-            const double inv1=inverseDenominator(s.gamma1,dot(n,seg.u1),cross1);
-            // The difference of u/(gamma-n.u) is needed only transverse to n.
-            // Evaluate the small kick directly instead of subtracting its
-            // two large field factors when consecutive momenta nearly agree.
-            Vec meanMinusN;
-            for (unsigned d=0;d<3;++d)
-              meanMinusN[d]=s.meanBeta[d]-n[d];
-            const double deltaDen=dot(meanMinusN,s.du);
-            Vec crossKick=cross(n,s.du);
-            const double scale=(seg.charge*lwScale/distance)*inv1;
-            for (unsigned d=0;d<3;++d)
-              crossKick[d]=(crossKick[d]-cross0[d]*(deltaDen*inv0))*scale;
-            const Vec e=cross(n,crossKick);
-            const double area[6]={e[0],e[1],e[2],-crossKick[0],-crossKick[1],-crossKick[2]};
-
-            if (spec_.nt)
-              {
-                long double first=binArrival(seg.x0,x,y,spec_.z,s.binBase0);
-                long double last=binArrival(seg.x1,x,y,spec_.z,s.binBase1);
-                if (last<first)
-                  { invalid|=2; continue; }
-                addTimeBins(&timeField_[6*p*spec_.nt],spec_,first,last,area);
-              }
+            const auto& s=sources[i];
+            double area[6];
+            if (!radiation::areaAt(s,x,y,spec_.z,area)) { invalid|=1; continue; }
+            const long double first=clocks[i].base0+radiation::transverseDelay(s.x0,x,y,spec_.z);
+            const long double last=clocks[i].base1+radiation::transverseDelay(s.x1,x,y,spec_.z);
+            if (!std::isfinite(first) || !std::isfinite(last)) { invalid|=4; continue; }
+            if (last<first) { invalid|=2; continue; }
+            addTimeBins(&timeField_[6*p*spec_.nt],spec_,first,last,area);
           }
       }
     if (invalid&1) throw std::domain_error("Finite radiation screen intersects a source midpoint");
+    if (invalid&4) throw std::domain_error("Nonfinite finite-screen arrival time");
     if (invalid&2) throw std::domain_error("Noncausal lab segment arrival at finite radiation screen");
   }
 }

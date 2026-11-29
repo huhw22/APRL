@@ -2,30 +2,34 @@
 
 [English](README.md)
 
-当前发行版为 **APRL 2.1.1**（`v2.1.1`）。虚拟屏记录粒子加速度辐射的时域电场和磁场，频谱可离线计算。开放边界参考电势由多个 MPI 进程分担，自洽残差所需的逐粒子取场由 OpenMP 线程并行计算。[发行说明](docs/releases/2.1.1.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
+当前稳定 CPU 发行版为 **APRL 2.1.2**（`v2.1.2`），支持 MPI 和 OpenMP。可选用显式交错 Boris、固定两轮中点和解析平面波荡器推进。旧输入卡沿用收敛中点默认行为。 [发行说明](docs/releases/2.1.2.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
 
 APRL 的英文全称为 **Accelerator Particles and Radiation in Lorentz
 Frames**。APRL 是采用 C++/MPI 实现的加速器粒子与辐射模拟程序，主可执行
 文件为 `aprl`。电磁推进直接使用国际单位制 E/B；标量势和矢量势不属于时间推进
 状态。
 
-## 2.1 用户可选算法
+GPU 独立测试分支为 `wfollowm_dev/gpu-test-20261129`，标签为 `gpu-test-20261129`，暂不推荐用于生产计算。 [GitLab GPU 测试版](https://git.tsinghua.edu.cn/huhw22/aprl_dev/-/tree/gpu-test-20261129) · [GitHub GPU 测试版](https://github.com/huhw22/APRL/tree/gpu-test-20261129)
 
-正式程序只接受下面两种粒子—场耦合方法：
+## 粒子时间推进与沉积形状
 
-| 方法 | `mesh.longitudinal_shape` | 使用定位 |
+通过 `mesh.source_time_integrator` 选择时间推进。
+
+| 设置 | 推进方式 | 使用范围 |
 |---|---|---|
-| 能量守恒＋三点核抑制 | `linear-binomial3` | 默认且首选 |
-| 能量守恒＋五次补偿（此前称“动量匹配”） | `quintic-compensated` | 备选对照；不保证严格总纵向动量守恒 |
+| `auto` | 优先使用显式交错 Boris | 支持条件以外用原容差中点法 |
+| `staggered-boris` | 整时刻取自场，提交一次电流，并可对子步中的已知外场细化 | 多 MPI 配普通场屏和粒子屏，匹配的 x/z 三点形状 |
+| `midpoint-two` | 每个有活动粒子的场步固定两轮中点试算 | 能量交换对照 |
+| `midpoint-converged` | 按原力和做功容差迭代 | 严格中点对照和旧卡兼容 |
 
-两者固定使用 `particle_coupling: conservative-source`、`current_filter: none`。
-省略算法键时也选择三点核；显式选择 Boris、简单线性、七点/notch、未知算法或额外实验电流滤波时，
-在读卡阶段直接报错，没有可绕过限制的旧算法命令行开关。底层数学参考例程仅供验证。
+旧卡省略时间推进方式时沿用原容差的 `midpoint-converged`，包括写有 `particle_coupling: conservative-source` 的卡。显式设置 `source_time_integrator: auto` 时，在适用配置下优先使用交错 Boris。多 MPI 搭配数值外场时，`auto` 仍选用收敛中点。若未指定旧耦合键，单独启用 `undulator_particle_pusher: forward-analytic` 也会采用自动选择。实际选择写入运行清单。默认形状为 `linear-binomial3` 三点核，中点法也支持 `quintic-compensated` 五次补偿。
+
+FEL 辐射计算按场屏相位、绝对带能和增益检验分辨率。若关注实验室系电子微小的平均净失能，需单独做加密对照。计算系做功残差衡量的是离散轨迹与沉积电流的功交换一致性。
 
 ```yaml
 mesh:
   field_solver: cowan-z
-  particle_coupling: conservative-source
+  source_time_integrator: auto
   longitudinal_shape: linear-binomial3  # 备选 quintic-compensated
   # 省略此项时随纵向核选择默认值。
   # transverse_x_shape: linear-binomial3
@@ -33,11 +37,10 @@ mesh:
   self_field_feedback: true
 ```
 
-两种算法均要求Cowan移动窗、配套参考供场、held固定面HDF5输入和自场反馈；
-旧固定网格/Boris卡，以及checkpoint/退休路线不属于本版正式输入。
+两类推进共用 Cowan 移动窗、配套参考供场、held 固定面 HDF5 输入和电荷匹配的电流沉积。要求更多粒子采样时，显式推进用整数时刻的自场半踢围住外场子步，网格仍推进一次。多 MPI 或多子步的显式路径支持原生场屏与普通粒子屏。虚拟 LW 屏、五次补偿或粒子子步功账本使用数值外场的中点推进。
 
 上面只是算法设置；完整工况从[示例卡](config/example.yaml)开始，按实际束流设置网格、磁铁和探测器。
-使用 `aprl --version` 确认程序版本，使用 `aprl --help` 查看这两个选项。
+使用 `aprl --version` 确认程序版本，使用 `aprl --help` 查看推进选项。
 
 ## 已测试的适用结论与限制
 
@@ -54,7 +57,7 @@ mesh:
 w≈355仅是当前测试的资源取舍，不能宣称保留一电子一宏粒子的噪声。完整收支必须保留有符号端口、侧流、
 时间端盖、粒子输运及实记源/数值通道；计算系离散加和闭合不等于lab物理闭合。
 
-版本范围与复现入口见[发行说明](docs/releases/2.1.1.md)、[发布验收](docs/releases/2.1.0.md#构建与核验)和[发布审计](docs/zh_CN/RELEASE_AUDIT.md)。
+版本范围与复现入口见[发行说明及验收流程](docs/releases/2.1.2.md)和[发布审计](docs/zh_CN/RELEASE_AUDIT.md)。
 
 ## 适用范围
 
@@ -78,9 +81,8 @@ seeded-FEL 与 laser-modulation 计算不属于已验证范围。
 
 - E/B 在交错 Yee 网格上以国际单位制推进。
 - 默认 `cowan-z` 格式消除轴向真空传播的相位误差；标准 Yee 格式用于回归。
-- 2.1 首选 `conservative-source` 能量守恒耦合配合 `linear-binomial3`
-  纵向三点核；另一个可选方法为五次补偿。用户输入中的 Boris、线性核和七点核会被拒绝。
-  外磁处理仍保留原有子步骤。
+- 默认收敛中点推进使用 `linear-binomial3` 纵向三点核，中点模式也支持五次补偿。
+  单个规定平面波荡器可以在显式交错或固定两轮中点模式下采用解析推进，端场和其他回退步骤沿用数值子步。
 - HDF5-v4 固定实验室面输入可选原有同步、冻结三维直线推进和冻结横向（held）
   三种启动方式。高 boost 回推使大量粒子落出有限横向网格时，推荐优先测试
   held；这不是出口场或辐射已收敛的声明，详见
@@ -174,7 +176,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=mpic++ -DBUILD_TESTING=ON
 cmake --build build -j
 cmake --build build --target verify_required
-mkdir demo-2.1
+mkdir -p demo-2.1/output/example
 cp config/example.yaml demo-2.1/run.yaml
 ./build/uniform_lab_plane_bunch_generator --output demo-2.1/particles.h5 \
   --length-m 1e-6 --current-A 0.001 --central-momentum-MeV-c 2 \

@@ -9,6 +9,8 @@
 
 namespace aprl
 {
+  namespace prescribed_orbit { struct PlanarUndulator; }
+
   struct SIFieldValue
   {
     FieldVector<Double> electric; /* V/m */
@@ -130,6 +132,8 @@ namespace aprl
     Double interactionEntranceLab() const;
     Double interactionExitLab() const;
 
+    void copyPlanarCoefficients(prescribed_orbit::PlanarUndulator&) const;
+
     static SIMagneticElement planarUndulatorFromK(
         Double strengthParameter, Double periodSI,
         Double entranceZSI, unsigned int numberOfPeriods,
@@ -165,6 +169,8 @@ namespace aprl
     std::size_t maxwellIncidentWaveCount() const;
     std::size_t prescribedLabWaveCount() const;
     std::size_t prescribedLabMagnetCount() const;
+    const SIMagneticElement* solePrescribedDipole() const;
+    const SIMagneticElement* solePrescribedPlanarUndulator() const;
 
     void sampleMaxwellIncidentLab(
         const FieldVector<Double>& positionLab,

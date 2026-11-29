@@ -228,6 +228,10 @@ namespace aprl
     validateGeometry();
   }
 
+  EBFieldGrid::~EBFieldGrid()
+  {
+  }
+
   const EBGridGeometry& EBFieldGrid::geometry() const { return geometry_; }
 
   YeeComponent& EBFieldGrid::ex() { return ex_; }

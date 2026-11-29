@@ -99,7 +99,8 @@ public:
   // With centered normal matching, the two Ez half-cells have the same
   // face average as the reference after completion of the interior half-cell.
   void setNewLayerCompletion(NewLayerCompletion completion,void* context,
-                             bool centerNormalReference = false);
+                             bool centerNormalReference = false,
+                             bool electricOnly = false,bool normalInletOnly = false);
   using StageObserver = void (*)(void*, const char*, const EBFieldGrid&);
   void setStageObserver(StageObserver observer, void* context);
   using DiscreteObserver = void (*)(void*, const char*, const EBFieldGrid&,

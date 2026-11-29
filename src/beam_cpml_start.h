@@ -142,13 +142,15 @@ inline void load(const std::string& dir,bool left,EBFieldGrid& grid,std::size_t 
     if(left) {
       const auto rows=grid.geometry().ny+1,width=product(rows,lx);
       const auto data=readSlab(path,globalNz+1,localOffset,u.nz(),width);
-      std::vector<Double>* hist=memory?&pml.checkpointHistory(term):nullptr;
+      auto current=memory?pml.copyCheckpointHistory(term):std::vector<Double>();
+      std::vector<Double>* hist=memory?&current:nullptr;
       if(hist)require(hist->size()==product(2*lx,product(u.nz(),u.ny())),"left history layout");
       for(std::size_t k=0;k<u.nz();++k)for(std::size_t j=0;j<u.ny();++j)for(std::size_t i=0;i<lx;++i) {
         const double v=data[(k*rows+j)*lx+i];
         if(hist)(*hist)[(i*u.nz()+k)*u.ny()+j]=v;
         else u(i,j,k)+=v;
       }
+      if (hist) pml.restoreCheckpointHistory(term,current);
     } else if(memory) {
       const auto layout=pml.nativeZHistoryLayout(term);
       const bool alongX=term%6==3 || term%6==4;

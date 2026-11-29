@@ -76,6 +76,16 @@ namespace aprl
        minimumImprovement(.1),frozenWeight(.2),fieldCellWeight(0.) {}
   };
 
+  enum class SourceTimeIntegrator
+  {
+    Auto,
+    StaggeredBoris,
+    MidpointTwo,
+    MidpointConverged
+  };
+
+  const char* sourceTimeIntegratorName(SourceTimeIntegrator mode);
+
   struct MeshConfig
   {
     std::size_t cells[3];
@@ -86,6 +96,7 @@ namespace aprl
     Double boostGamma;
     unsigned int particleStepsPerUndulatorPeriod;
     unsigned int maximumParticleSubsteps;
+    Double undulatorFringeMaxSubstepS; // zero uses the legacy subdivision
     EBMaxwellSolver fieldSolver;
     EBCurrentFilter currentFilter;
     /* Diagnostic control: keep evolving/depositing fields, but omit their
@@ -95,6 +106,8 @@ namespace aprl
     // pusher/depositor, but omit grid E/B from the particle force.
     bool oneWaySourceDiagnostic;
     bool conservativeSourceCoupling;
+    SourceTimeIntegrator sourceTimeIntegrator;
+    bool forwardAnalyticUndulator;
     bool longitudinalQuintic;
     bool longitudinalNotch;
     bool longitudinalBinomial3;

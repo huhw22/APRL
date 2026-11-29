@@ -2,6 +2,7 @@
 #define DIRECT_EB_CPML_H
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -49,6 +50,11 @@ namespace aprl
      * Restore values into the existing history; never resize these arrays.
      * Geometry and CPML parameters must match before restoring a history. */
     std::size_t checkpointHistoryCount() const;
+    std::size_t checkpointHistorySize(std::size_t index) const;
+    // Value access for bounded serialization. The reference-returning API
+    // below additionally guarantees that a retained vector view stays live.
+    std::vector<Double> copyCheckpointHistory(std::size_t index) const;
+    void restoreCheckpointHistory(std::size_t index,const std::vector<Double>& values);
     std::vector<Double>& checkpointHistory(std::size_t index);
     const std::vector<Double>& checkpointHistory(std::size_t index) const;
 
@@ -65,6 +71,10 @@ namespace aprl
     std::vector<Double> packNativeZHistory(std::size_t index) const;
     void restoreNativeZHistory(std::size_t index,
                                const std::vector<Double>& zMajorValues);
+
+  protected:
+    // A bounded moving-window operation, with no reference exposed to callers.
+    std::vector<Double>& hostHistoryForRemap(std::size_t index);
 
   private:
     struct Impl;

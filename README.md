@@ -2,32 +2,44 @@
 
 [中文说明](README.zh-CN.md)
 
-The current release is **APRL 2.1.1** (`v2.1.1`). A virtual screen records the time-domain electric and magnetic fields from particle acceleration for offline spectral analysis. MPI distributes the open-boundary reference potential calculation, and OpenMP parallelizes field sampling for the self-consistent residual. See the [release notes](docs/releases/2.1.1.md) and [100,000-electron beam example](examples/beam_cpml_100k/README.zh-CN.md).
+The stable CPU release is **APRL 2.1.2** (`v2.1.2`). It supports MPI and OpenMP and adds opt-in staggered Boris, fixed two-round midpoint stepping, and analytic planar-undulator tracking. Existing input cards keep the converged midpoint default. See the [release notes](docs/releases/2.1.2.md) and the [100,000-electron beam example](examples/beam_cpml_100k/README.zh-CN.md).
 
 APRL is a C++/MPI program for accelerator-particle and radiation simulations
 in Lorentz-boosted frames. The primary executable is `aprl`. Electromagnetic
 evolution uses SI electric and magnetic fields directly; scalar and vector
 potentials are not part of the time-advance state.
 
-## Algorithms in 2.1
+The GPU test branch (`wfollowm_dev/gpu-test-20261129`, tag `gpu-test-20261129`) is for evaluation only. Use the CPU release for production runs. [GPU test on GitLab](https://git.tsinghua.edu.cn/huhw22/aprl_dev/-/tree/gpu-test-20261129) · [GPU test on GitHub](https://github.com/huhw22/APRL/tree/gpu-test-20261129)
 
-The installed solver accepts exactly two particle–field coupling algorithms:
+## Particle advance and source shape
 
-| Choice | `mesh.longitudinal_shape` | Use |
+Select the source time integrator with `mesh.source_time_integrator`.
+
+| Setting | Time advance | Use |
 |---|---|---|
-| Energy-conserving three-point | `linear-binomial3` | Default; preferred baseline |
-| Energy-conserving quintic compensation (historically “momentum matching”) | `quintic-compensated` | Alternative comparison; no guarantee of strict total momentum conservation |
+| `auto` | Prefer staggered Boris where supported | Original midpoint tolerance for other supported configurations |
+| `staggered-boris` | Integer-time self-field gather and one current deposit, with prescribed-field substeps when requested | CPU MPI with ordinary screens and matched x/z three-point shapes |
+| `midpoint-two` | Fixed two midpoint trials when particles are active | Controlled energy-exchange comparison |
+| `midpoint-converged` | Original midpoint force and work tolerances | Higher work consistency and legacy input compatibility |
 
-Both use `particle_coupling: conservative-source` and `current_filter: none`.
-Omitting the algorithm keys selects the three-point method. Explicit Boris,
-plain linear, seven-point/notch, unknown methods and the separate experimental
-current filter fail during configuration loading; there is no legacy-mode CLI
-switch. Low-level reference kernels remain in the verification code.
+Older cards with no time integrator setting retain the original converged
+midpoint policy, including cards that specify `particle_coupling: conservative-source`.
+Set `source_time_integrator: auto` to prefer staggered Boris where supported.
+With the numerical pusher on multiple MPI ranks, `auto` uses converged midpoint.
+Selecting `undulator_particle_pusher: forward-analytic` by itself also opts into
+automatic selection when the card has no legacy coupling selector.
+The run manifest records the selected mode. The default three-point source
+shape is `linear-binomial3`. Midpoint also supports `quintic-compensated`.
+
+For FEL radiation runs, assess resolution with the field phase, absolute band
+energy and gain. Small mean electron energy loss in the laboratory frame needs
+its own refinement check. The computational-frame work residual measures the
+consistency of the discrete orbit and deposited current.
 
 ```yaml
 mesh:
   field_solver: cowan-z
-  particle_coupling: conservative-source
+  source_time_integrator: auto
   longitudinal_shape: linear-binomial3  # or quintic-compensated
   # Omit transverse_x_shape to select the matching default for each longitudinal_shape.
   # transverse_x_shape: linear-binomial3
@@ -35,9 +47,12 @@ mesh:
   self_field_feedback: true
 ```
 
-Both algorithms require the Cowan moving window, its matched reference supply,
-held fixed-plane HDF5 input and self-field feedback. Legacy fixed-grid/Boris
-cards and checkpoint/retirement routes are not supported production inputs.
+Both advances share the Cowan moving window, its matched reference supply,
+held fixed-plane HDF5 input and charge-matched current deposition. Staggered
+Boris supports prescribed-field substeps and CPU rank decomposition with
+ordinary particle and native field planes. Choose `staggered-boris`
+explicitly to opt in on CPU MPI cards. Midpoint also supports the virtual
+LW screen, substep work diagnostics and the quintic shape.
 
 These are algorithm settings, not a complete beamline card. Start from
 [config/example.yaml](config/example.yaml), set the actual beam, mesh, magnets
@@ -64,7 +79,7 @@ you intend to report. Retain signed field ports, side flux, time caps, particle
 transport and recorded source/numerical channels when checking energy; a closed
 boost-frame discrete sum is not proof of laboratory physical closure.
 
-See [release notes](docs/releases/2.1.1.md), [acceptance procedure](docs/releases/2.1.0.md#构建与核验)
+See [release notes and acceptance procedure](docs/releases/2.1.2.md)
 and [release audit](docs/RELEASE_AUDIT.md) for scope and reproduction.
 
 ## Scope
@@ -94,10 +109,11 @@ require that boundary source are outside the validated scope.
 - E and B are advanced on a staggered Yee lattice in SI units.
 - The default `cowan-z` stencil removes vacuum phase error on the axial
   propagation direction; the standard Yee update is retained for regression.
-- The preferred coupling is `conservative-source` with the `linear-binomial3`
-  longitudinal kernel. The alternative is `quintic-compensated`; retired Boris,
-  linear and seven-point input choices are rejected. Analytical magnetic devices
-  retain their prescribed-field substeps.
+- The default converged midpoint coupling uses the `linear-binomial3`
+  longitudinal kernel. The midpoint integrators also support `quintic-compensated`.
+  Select the optional analytic pusher for a prescribed planar undulator with
+  staggered Boris or two-round midpoint stepping. End-field and other fallback
+  steps use numerical substeps.
 - HDF5-v4 fixed-lab-plane input offers legacy synchronization, frozen
   three-dimensional ballistic startup, and frozen held-transverse startup.
   For high-boost input where back-projection puts many particles outside a
@@ -218,7 +234,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_COMPILER=mpic++ -DBUILD_TESTING=ON
 cmake --build build -j
 cmake --build build --target verify_required
-mkdir demo-2.1
+mkdir -p demo-2.1/output/example
 cp config/example.yaml demo-2.1/run.yaml
 ./build/uniform_lab_plane_bunch_generator --output demo-2.1/particles.h5 \
   --length-m 1e-6 --current-A 0.001 --central-momentum-MeV-c 2 \

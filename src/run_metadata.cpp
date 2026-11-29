@@ -258,7 +258,14 @@ namespace aprl
                    << (config.mesh.selfFieldFeedback ?
                        "true" : "false") << "\n";
             if(config.mesh.conservativeSourceCoupling)
-              stream << "  particle_coupling: conservative-source\n";
+              stream << "  particle_coupling: conservative-source\n"
+                     << "  source_time_integrator: "
+                     << sourceTimeIntegratorName(config.mesh.sourceTimeIntegrator) << '\n';
+            if(config.mesh.forwardAnalyticUndulator)
+              stream << "  undulator_particle_pusher: forward-analytic\n";
+            if(config.mesh.undulatorFringeMaxSubstepS > 0.0)
+              stream << "  undulator_fringe_max_substep_s: "
+                     << config.mesh.undulatorFringeMaxSubstepS << '\n';
             if(config.mesh.longitudinalQuintic)
               stream << "  longitudinal_shape: quintic-compensated\n";
             if(config.mesh.oneWaySourceDiagnostic)

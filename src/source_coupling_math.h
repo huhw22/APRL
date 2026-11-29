@@ -2,6 +2,7 @@
 #define APRL_SOURCE_COUPLING_MATH_H
 // Local equations validated by the independent source-coupling prototype.
 #include "eb_particles.h"
+#include "conservative_particle_step.h"
 #include "eb_deposition.h"
 #include "z_partition.h"
 #include "transverse_source_shape.h"
@@ -270,26 +271,11 @@ inline Vec openOrbitMagnetic(const EBFieldGrid& f,const Vec& origin,
 // roundoff. It is the momentum equation in RelSIM Appendix A, not its approximate
 // global response. The magnetic force and position share the energy velocity.
 inline unsigned momentum(Vec& u,const Vec& e,const Vec& magnetic,Double q,Double m,Double h,Double knownGamma=0.) {
- const Vec before(u);const Double g0=knownGamma>0.?knownGamma:BoostFrameTransform::gammaFromProperVelocity(before);
- Vec kick(e);kick*=q*h/(2*m*SI::c);Vec b(magnetic);b*=q*h/(2*m);
- Vec a(before);a+=kick;const Vec axb=cross(a,b);
- const Double b2=scalar(b,b),ka=scalar(kick,a),kb=scalar(kick,b),ab=scalar(a,b),kcross=scalar(kick,axb);
- const Double first=scalar(kick,before)/g0;
- Double G=g0+first+(scalar(kick,kick)+kcross/g0-first*first)/g0;
- G=std::max(G,.5*(g0+1.));unsigned iteration=0;
- for(;iteration<12;++iteration) {
-  const Double den=G*G+b2,numerator=G*G*ka+G*kcross+ab*kb;
-  const Double f=G*(G-g0)-numerator/den;
-  const Double derivative=2*G-g0-((2*G*ka+kcross)*den-2*G*numerator)/(den*den);
-  const Double correction=f/derivative;const Double next=G-correction;
-  if(!std::isfinite(next)||next<.5*(g0+1.)-1e-13)throw std::runtime_error("Nonphysical local mean-gamma root");
-  G=std::max(next,.5*(g0+1.));
-  if(std::abs(correction)<=8*std::numeric_limits<Double>::epsilon()*std::max(1.,G))break;
- }
- if(iteration==12)throw std::runtime_error("Local mean-gamma root did not converge");
- const Double den=G*G+b2;
- for(unsigned k=0;k<3;++k)u[k]=2*(G*G*a[k]+ab*b[k]+G*axb[k])/den-before[k];
- return iteration+1;
+ const double g0=knownGamma>0. ? knownGamma : BoostFrameTransform::gammaFromProperVelocity(u);
+ const int result=conservative_orbit::momentum(u,e,magnetic,q,m,h,g0,SI::c);
+ if (result==-1) throw std::runtime_error("Nonphysical local mean-gamma root");
+ if (result==-2) throw std::runtime_error("Local mean-gamma root did not converge");
+ return static_cast<unsigned>(result);
 }
 struct PushWork {
  long double grid=0.,prescribed=0.,absoluteGrid=0.;unsigned rootIterations=0;

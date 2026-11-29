@@ -19,7 +19,9 @@ namespace aprl
     std::uint64_t id;                   /* globally unique runtime id */
     std::uint64_t sourceId;             /* optional input-record id */
     bool frozen;                        /* upstream lab-plane source state */
+    bool leapfrogHalfStep;              /* staggered momentum or deferred self-field half kick */
     Double frozenBetaZ;                 /* cached held speed; valid while frozen */
+    Double deferredSelfHalf;            /* seconds still owed by a split leapfrog push */
 
     RelativisticParticleSI();
   };

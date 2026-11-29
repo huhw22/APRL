@@ -202,6 +202,7 @@ namespace aprl
   {
   public:
     explicit EBFieldGrid(const EBGridGeometry& geometry);
+    ~EBFieldGrid();
 
     EBFieldGrid(const EBFieldGrid&) = delete;
     EBFieldGrid& operator=(const EBFieldGrid&) = delete;

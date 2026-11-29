@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that a real committed-step screen leaves both release solvers unchanged."""
+"""Check that a committed-step screen leaves both source shapes unchanged under midpoint."""
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -58,7 +58,12 @@ def main(aprl, generator, card, spectrum_script, work):
             for enabled in (False, True):
                 case = root/(shape+("-on" if enabled else "-off"))
                 case.mkdir()
-                text = card.read_text().replace("@ALGORITHM@", "  longitudinal_shape: "+shape)
+                algorithm = "  longitudinal_shape: " + shape
+                # Auto uses midpoint when virtual LW diagnostics are enabled.
+                # Hold the actual integrator fixed when testing transparency.
+                if not enabled:
+                    algorithm += "\n  source_time_integrator: midpoint-converged"
+                text = card.read_text().replace("@ALGORITHM@", algorithm)
                 text = text.replace("@PARTICLE_FILE@", str(beam)).replace("@REFERENCE_DIR@", str(case/"reference"))
                 if enabled:
                     text += """
@@ -80,6 +85,8 @@ radiation_screen:
                 log = run([aprl, path], case)
                 (case/"run.log").write_text(log)
                 assert "Configured stop reached:" in log, log
+                manifest = (case/"run-manifest.yaml").read_text()
+                assert "\n  source_time_integrator: midpoint-converged\n" in manifest
                 cases.append(case)
             off, on = cases
             for relative in ("detectors/field.h5", "detectors/particles.h5", "ledger/energy-ledger.h5"):

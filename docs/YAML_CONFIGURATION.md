@@ -243,6 +243,46 @@ the Maxwell Nyquist frequency, resolve intra-step radiation current, or permit
 a coarser radiation grid. The value `1` in the reference examples is only for
 smoke testing. See `docs/PARTICLE_SUBCYCLING.md` for the numerical contract.
 
+`mesh.source_time_integrator` defaults to `midpoint-converged` for old cards,
+including those with no integrator or legacy coupling selector. Use explicit
+`auto` to prefer staggered Boris in eligible cases. A card explicitly selecting
+`forward-analytic` with neither selector also uses `auto`.
+
+`mesh.undulator_particle_pusher` defaults to `boris`. Select
+`forward-analytic` with `staggered-boris` for a single prescribed planar
+undulator. The forward near-axis orbit advances by one analytic body map or
+an exact external-field-free drift for an eligible full field step. An
+ineligible step uses the configured Boris sampling. Set
+`mesh.undulator_fringe_max_substep_s: 1.5e-16` to limit the Gaussian fringe
+microstep to 0.15 fs in the computational frame. The value is always in
+seconds and must be finite and positive. APRL uses
+`max(1, ceil(field_dt / undulator_fringe_max_substep_s))` for a full field
+step in the fringe. Startup reports the requested limit, resolved count and
+actual microstep. A count exceeding `maximum_particle_substeps` is an error.
+Omitting the limit preserves the four-times ordinary sampling rule capped
+by `maximum_particle_substeps`. The limit applies only to
+`undulator_particle_pusher: forward-analytic`.
+
+Start the longitudinal field grid at about 40 cells per computational-frame
+target radiation wavelength and refine it against the phase and band energy
+of interest. This mesh recommendation is independent of the physical fringe
+microstep limit. Grid fields, current deposition and ordinary particle-plane
+diagnostics advance on the field step. CPU staggered Boris can use multiple
+MPI ranks with native field and ordinary particle screens. A particle carries
+its momentum time level and any deferred half-kick duration across slabs.
+An existing multi-rank `auto` card without `forward-analytic`
+retains the converged midpoint mode.
+
+The `forward-analytic` option also accepts `midpoint-two` with one or
+multiple MPI ranks.
+Each trial matches particle work to the deposited F3 chord, with numerical
+energy-velocity fallback at the fringe. The final grid field can leave a
+fixed-point work defect after two iterations. This combination requires
+matched x/z three-point shapes and ordinary screen diagnostics.
+For an interior particle/grid work check, set `APRL_PLANAR_WORK_AUDIT=1`
+on every rank and sum the per-rank `planar-work-rank-*.csv` records. The audit
+collar follows the physical window boundaries across MPI slabs.
+
 `boost_gamma` selects one constant inertial computational frame for the whole
 run. It is editable per card but is not changed when particles enter or leave
 an element: a time-dependent boost would be a non-inertial coordinate system

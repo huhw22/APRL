@@ -1,13 +1,20 @@
 cmake_minimum_required(VERSION 3.16)
 
 # APRL: Accelerator Particles and Radiation in Lorentz Frames.
-project(APRL VERSION 2.1.1 LANGUAGES C CXX)
+project(APRL VERSION 2.1.2 LANGUAGES C CXX)
 
-execute_process(COMMAND git rev-parse --verify HEAD
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-  OUTPUT_VARIABLE APRL_SOURCE_REVISION
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  ERROR_QUIET)
+if(DEFINED APRL_GPU_BACKEND AND NOT APRL_GPU_BACKEND STREQUAL "NONE")
+  message(FATAL_ERROR "APRL 2.1.2 is the CPU release. See the gpu-test-20261129 tag for CUDA or DTK builds.")
+endif()
+
+# An extracted source package can live inside an unrelated Git checkout.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(COMMAND git rev-parse --verify HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE APRL_SOURCE_REVISION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+endif()
 if(NOT APRL_SOURCE_REVISION)
   set(APRL_SOURCE_REVISION "unknown")
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/SOURCE_REVISION")
@@ -154,6 +161,7 @@ set(DIRECT_EB_SOURCES
 )
 
 add_library(direct_eb_core STATIC ${DIRECT_EB_SOURCES})
+
 target_include_directories(direct_eb_core
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src

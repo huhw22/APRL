@@ -55,8 +55,7 @@ public:
     throw std::logic_error("Open trace requested away from a transverse boundary");
   }
   // Collective when comm has several ranks. Only rank zero supplies sources
-  // and retains the resulting trace. Each target is evaluated on one rank;
-  // its source loop, interpolation and summation order are unchanged.
+  // and retains the resulting trace. Each target is evaluated on one rank.
   void build(const Sources& rootSource,const EBGridGeometry& g,double gamma,
              MPI_Comm comm=MPI_COMM_SELF) {
     if(comm==MPI_COMM_NULL) throw std::invalid_argument("Null open trace communicator");
@@ -118,10 +117,10 @@ public:
       const int cs=(ns+2+ds-1)/ds+8, cz=(nz+dz-1)/dz+8;
       std::vector<double> coarse,rows;
       coarsePoints+=std::size_t(cs)*cz;
-      evaluate(std::size_t(cs)*cz,coarse,comm,[&](std::size_t index) {
+      evaluate(std::size_t(cs)*cz,coarse,comm,source,[&](std::size_t index) {
         const int k=index/cs,p=index%cs;
         const double tangent=((p-3)*ds-1)*hs;
-        return source.potential(fixedX?fixed:tangent,fixedX?tangent:fixed,(k-3)*dz*hz);
+        return TargetPoint{fixedX?fixed:tangent,fixedX?tangent:fixed,(k-3)*dz*hz};
       });
       const std::size_t offset=fixedX?t*(ny+3):4*(ny+3)+t*(nx+3);
       reference_detail::collectively(comm,[&] {
@@ -150,10 +149,10 @@ public:
         return std::array<int,2>{{k,p}};
       };
       std::vector<double> exactChecks;
-      evaluate(99,exactChecks,comm,[&](std::size_t index) {
+      evaluate(99,exactChecks,comm,source,[&](std::size_t index) {
         const auto kp=checkIndex(index/9,index%9);
         const double tangent=(kp[1]-1)*hs;
-        return source.potential(fixedX?fixed:tangent,fixedX?tangent:fixed,kp[0]*hz);
+        return TargetPoint{fixedX?fixed:tangent,fixedX?tangent:fixed,kp[0]*hz};
       });
       reference_detail::collectively(comm,[&] {
         if(rank!=0) return;
@@ -170,10 +169,10 @@ public:
       if(tileError>2.e-7) {
         ++fallbackTiles;
         std::vector<double> native;
-        evaluate(std::size_t(nz-1)*(ns+3),native,comm,[&](std::size_t index) {
+        evaluate(std::size_t(nz-1)*(ns+3),native,comm,source,[&](std::size_t index) {
           const int k=1+index/(ns+3),p=index%(ns+3);
           const double tangent=(p-1)*hs;
-          return source.potential(fixedX?fixed:tangent,fixedX?tangent:fixed,k*hz);
+          return TargetPoint{fixedX?fixed:tangent,fixedX?tangent:fixed,k*hz};
         });
         if(rank==0) for(int k=1;k<nz;++k) for(int p=0;p<ns+3;++p)
           values[k*width+offset+p]=native[std::size_t(k-1)*(ns+3)+p];
@@ -181,8 +180,10 @@ public:
     }
   }
 private:
-  template<class Potential> void evaluate(std::size_t count,std::vector<double>& result,
-                                         MPI_Comm comm,Potential potential) {
+  struct TargetPoint { double x, y, z; };
+  template<class Target> void evaluate(std::size_t count,std::vector<double>& result,
+                                      MPI_Comm comm,const Sources& source,
+                                      Target target) {
     int rank=0,ranks=1;MPI_Comm_rank(comm,&rank);MPI_Comm_size(comm,&ranks);
     // Quotient/remainder partition avoids both int counts and count*rank overflow.
     const auto begin=[&](int r) {return (count/ranks)*r+std::min(count%ranks,std::size_t(r));};
@@ -190,12 +191,15 @@ private:
     std::vector<double> local;
     reference_detail::collectively(comm,[&] {
       local.resize(take);if(rank==0)result.resize(count);
-    });
-    const int threads=computeThreadCount();(void)threads;
+      const int threads=computeThreadCount();(void)threads;
 #ifdef APRL_HAS_OPENMP
 #pragma omp parallel for num_threads(threads) if(threads>1)
 #endif
-    for(std::size_t p=0;p<take;++p)local[p]=potential(first+p);
+      for(std::size_t p=0;p<take;++p) {
+        const auto point=target(first+p);
+        local[p]=source.potential(point.x,point.y,point.z);
+      }
+    });
     localPotentialEvaluations+=take;
     const std::size_t batch=4*1024*1024;
     if(rank==0) {

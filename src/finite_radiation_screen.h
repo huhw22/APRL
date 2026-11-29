@@ -33,7 +33,7 @@ namespace aprl
     void accumulate(const std::vector<RadiationSegment>& segments);
     const RadiationScreenSpec& spec() const { return spec_; }
     // [ny,nx,nt,6]: same components, in V/m, mean over each arrival-time bin.
-    const std::vector<double>& timeField() const { return timeField_; }
+    const std::vector<double>& timeField() const;
     // Finalization hands the storage to the caller for in-place MPI reduction.
     // Once the output has been taken, accumulation is closed.
     std::vector<double> releaseTimeField();
@@ -41,7 +41,7 @@ namespace aprl
   private:
     bool released_=false;
     RadiationScreenSpec spec_;
-    std::vector<double> timeField_;
+    mutable std::vector<double> timeField_;
   };
 }
 #endif

@@ -67,6 +67,9 @@ struct TransverseReferenceCurrent::Impl {
   struct Cache {std::size_t start=std::numeric_limits<std::size_t>::max(),stamp=0;std::vector<double> data;};
   Header h;std::vector<Point> target;int fd=-1;std::array<Cache,2> cache;std::size_t clock=0,step=0;
   std::vector<double> current,oldElectric;std::ofstream work;long double cumulative=0.;bool audit=false,applied=false;
+  bool currentCached=false;
+  std::ptrdiff_t currentOffset=0;
+  double currentBeta=0.;
   Impl(const std::string& file,const EBGridGeometry& g,const std::size_t guards[3],double beta,const std::string& output,bool transverseXBinomial3)
       :h(header(g,guards,beta,transverseXBinomial3)),target(points(g,guards)) {
     fd=::open(file.c_str(),O_RDONLY);if(fd<0)throw std::runtime_error("Cannot open reference surface current");
@@ -97,24 +100,50 @@ struct TransverseReferenceCurrent::Impl {
     for(double x:b.data)if(!std::isfinite(x))throw std::runtime_error("Nonfinite reference current cache");
     return b.data.data()+(k-start)*h.count;
   }
+  void interpolate(double z,double* values) {
+    if(!std::isfinite(z)||z<0.||z>h.nz-1)
+      throw std::out_of_range("Reference surface-current query outside domain");
+    const auto lo=static_cast<std::size_t>(std::floor(z));
+    const double fraction=z-lo;
+    const auto* a=row(lo);
+    if (fraction==0.) {
+      std::copy_n(a,target.size(),values);
+      return;
+    }
+    const auto* b=row(std::min<std::size_t>(lo+1,h.nz-1));
+    for(std::size_t p=0;p<target.size();++p) values[p]=(1.-fraction)*a[p]+fraction*b[p];
+  }
 };
 TransverseReferenceCurrent::TransverseReferenceCurrent(const std::string& file,const EBGridGeometry& g,const std::size_t guards[3],double beta,const std::string& work,bool transverseXBinomial3)
  :impl_(new Impl(file,g,guards,beta,work,transverseXBinomial3)) {}
 TransverseReferenceCurrent::~TransverseReferenceCurrent()=default;
-void TransverseReferenceCurrent::apply(EBFieldGrid& f,std::ptrdiff_t offset,std::size_t step,double beta,bool collect) {
-  auto& s=*impl_;if(s.applied)throw std::logic_error("Unfinished reference source step");s.step=step+1;s.audit=collect;
-  const auto nz=f.geometry().nz;s.current.resize(collect?nz*s.target.size():0);s.oldElectric.resize(s.current.size());
+void TransverseReferenceCurrent::apply(EBFieldGrid& f,std::ptrdiff_t offset,std::size_t step,
+                                      double beta,bool collect,bool reuseWithinStep) {
+  auto& s=*impl_;
+  if(s.applied)throw std::logic_error("Unfinished reference source step");
+  const auto nz=f.geometry().nz, width=s.target.size();
+  const auto count=nz*width;
+  // Every trial uses the same prescribed wall source. Particle current and the
+  // E values used for its work are sampled anew for each application.
+  const bool reuse=reuseWithinStep && s.currentCached && s.step==step+1 &&
+    s.currentOffset==offset && s.currentBeta==beta && s.current.size()==count;
+  s.currentCached=false;
+  const bool allPlanes=collect || reuseWithinStep;
+  s.current.resize(allPlanes ? count : width);
+  s.oldElectric.resize(collect ? count : 0);
+  auto& jz=f.jz();
+  const auto& ez=f.ez();
   for(std::size_t k=0;k<nz;++k) {
-    const double z=static_cast<double>(offset)+k-beta*static_cast<double>(step+1);
-    if(!std::isfinite(z)||z<0.||z>s.h.nz-1)throw std::out_of_range("Reference surface-current query outside domain");
-    const auto lo=static_cast<std::size_t>(std::floor(z)),hi=std::min<std::size_t>(lo+1,s.h.nz-1);const double fraction=z-lo;
-    const auto* a=s.row(lo);const auto* b=s.row(hi);
-    for(std::size_t p=0;p<s.target.size();++p) {
-      const auto& q=s.target[p];const double value=fraction==0.?a[p]:(1.-fraction)*a[p]+fraction*b[p];
-      if(collect){s.current[k*s.target.size()+p]=value;s.oldElectric[k*s.target.size()+p]=f.ez()(q.i,q.j,k);}
-      f.jz()(q.i,q.j,k)+=value;
+    double* values=s.current.data()+(allPlanes?k*width:0);
+    if (!reuse) s.interpolate(static_cast<double>(offset)+k-beta*static_cast<double>(step+1),values);
+    for(std::size_t p=0;p<width;++p) {
+      const auto& q=s.target[p];
+      if(collect) s.oldElectric[k*width+p]=ez(q.i,q.j,k);
+      jz(q.i,q.j,k)+=values[p];
     }
   }
+  s.step=step+1;s.audit=collect;
+  s.currentOffset=offset;s.currentBeta=beta;s.currentCached=reuseWithinStep;
   s.applied=true;
 }
 TransverseReferenceCurrent::Work TransverseReferenceCurrent::finish(const EBFieldGrid& f) {

@@ -371,6 +371,12 @@ namespace aprl
         }
     }
 
+    std::vector<Double>& historyAt(std::size_t index) {
+      if (index>=12) throw std::out_of_range("CPML checkpoint history index is out of range");
+      const unsigned comp=(index%6)/2;
+      const unsigned axis=(comp+1+index%2)%3;
+      return (index<6 ? magneticTerm[comp][axis] : electricTerm[comp][axis])->history;
+    }
     std::size_t memoryBytes() const
     {
       std::size_t result = 0;
@@ -402,6 +408,7 @@ namespace aprl
   {}
 
   EBConvolutionalPML::~EBConvolutionalPML() {}
+
 
   void EBConvolutionalPML::afterMagneticUpdate(
       EBFieldGrid& fields, const EBElectricHaloView& halo)
@@ -548,32 +555,32 @@ namespace aprl
     return 12;
   }
 
-  std::vector<Double>& EBConvolutionalPML::checkpointHistory(
-      std::size_t index)
-  {
-    if (index >= checkpointHistoryCount())
-      throw std::out_of_range("CPML checkpoint history index is out of range");
-    const unsigned int pairs[6][2] = {
-      {0, 1}, {0, 2}, {1, 2}, {1, 0}, {2, 0}, {2, 1}
-    };
-    const unsigned int component = pairs[index % 6][0];
-    const unsigned int derivative = pairs[index % 6][1];
-    return (index < 6 ? impl_->magneticTerm[component][derivative] :
-                       impl_->electricTerm[component][derivative])->history;
+  std::size_t EBConvolutionalPML::checkpointHistorySize(std::size_t index) const {
+    return impl_->historyAt(index).size();
   }
 
-  const std::vector<Double>& EBConvolutionalPML::checkpointHistory(
-      std::size_t index) const
-  {
-    if (index >= checkpointHistoryCount())
-      throw std::out_of_range("CPML checkpoint history index is out of range");
-    const unsigned int pairs[6][2] = {
-      {0, 1}, {0, 2}, {1, 2}, {1, 0}, {2, 0}, {2, 1}
-    };
-    const unsigned int component = pairs[index % 6][0];
-    const unsigned int derivative = pairs[index % 6][1];
-    return (index < 6 ? impl_->magneticTerm[component][derivative] :
-                       impl_->electricTerm[component][derivative])->history;
+  std::vector<Double> EBConvolutionalPML::copyCheckpointHistory(std::size_t index) const {
+    const auto& host=impl_->historyAt(index);
+    return host;
+  }
+
+  void EBConvolutionalPML::restoreCheckpointHistory(std::size_t index,const std::vector<Double>& values) {
+    auto& host=impl_->historyAt(index);
+    if (values.size()!=host.size()) throw std::invalid_argument("CPML checkpoint history size changed");
+    std::copy(values.begin(),values.end(),host.begin());
+  }
+
+  std::vector<Double>& EBConvolutionalPML::hostHistoryForRemap(std::size_t index) {
+    return impl_->historyAt(index);
+  }
+
+  std::vector<Double>& EBConvolutionalPML::checkpointHistory(std::size_t index) {
+    return impl_->historyAt(index);
+  }
+
+  const std::vector<Double>& EBConvolutionalPML::checkpointHistory(std::size_t index) const {
+    // Either kind of returned reference may outlive the next update.
+    return const_cast<EBConvolutionalPML*>(this)->checkpointHistory(index);
   }
 
   EBConvolutionalPML::NativeZHistoryLayout
@@ -609,7 +616,7 @@ namespace aprl
   {
     const NativeZHistoryLayout layout = nativeZHistoryLayout(index);
     const unsigned int derivative[6] = {1, 2, 2, 0, 0, 1};
-    const std::vector<Double>& history = checkpointHistory(index);
+    const auto& history=impl_->historyAt(index);
     std::vector<Double> packed(history.size());
     if (packed.empty()) return packed;
     const unsigned int axis = derivative[index % 6];
@@ -631,7 +638,7 @@ namespace aprl
       std::size_t index, const std::vector<Double>& packed)
   {
     const NativeZHistoryLayout layout = nativeZHistoryLayout(index);
-    std::vector<Double>& history = checkpointHistory(index);
+    auto& history=impl_->historyAt(index);
     if (packed.size() != history.size())
       throw std::invalid_argument("CPML native-z restore length changed");
     if (packed.empty()) return;

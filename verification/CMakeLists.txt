@@ -15,6 +15,7 @@ foreach(target aprl_boris_work_checks aprl_energy_plane_checks)
 endforeach()
 add_test(NAME boris_work_audit COMMAND aprl_boris_work_checks)
 set_tests_properties(boris_work_audit PROPERTIES LABELS "required;energy_audit")
+
 # MPI energy-plane modules are run explicitly by the bounded cluster campaign.
 
 option(APRL_ENABLE_PHYSICS_ANALYSIS
@@ -374,6 +375,7 @@ foreach(pair "three-point|linear-binomial3" "momentum-matching|quintic-compensat
       "-DCHECKER=$<TARGET_FILE:aprl_output_checks>"
       "-DCARD=${APRL_VERIFY_CARDS}/release-algorithm.yaml.in" "-DVERSION=${PROJECT_VERSION}"
       "-DWORK=${APRL_VERIFY_WORK}/algorithm-${name}" "-DSHAPE=${shape}"
+      -DLEGACY_COUPLING=ON -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_release_algorithm.cmake")
   aprl_required_mpi_test(required.algorithms.${name}-mpi2
     ${CMAKE_COMMAND} "-DAPRL=$<TARGET_FILE:aprl>"
@@ -382,6 +384,7 @@ foreach(pair "three-point|linear-binomial3" "momentum-matching|quintic-compensat
       "-DCARD=${APRL_VERIFY_CARDS}/release-algorithm.yaml.in" "-DVERSION=${PROJECT_VERSION}"
       "-DWORK=${APRL_VERIFY_WORK}/algorithm-${name}-mpi2" "-DSHAPE=${shape}"
       "-DRANKS=2" "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+      -DLEGACY_COUPLING=ON -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_release_algorithm.cmake")
   aprl_required_mpi_test(required.algorithms.${name}-compare
     $<TARGET_FILE:aprl_output_checks> compare-particles
@@ -390,6 +393,55 @@ foreach(pair "three-point|linear-binomial3" "momentum-matching|quintic-compensat
   set_tests_properties(required.algorithms.${name}-compare PROPERTIES
     DEPENDS "required.algorithms.${name}-smoke;required.algorithms.${name}-mpi2")
 endforeach()
+set(APRL_TIME_INTEGRATOR_TEST
+  ${CMAKE_COMMAND} "-DAPRL=$<TARGET_FILE:aprl>"
+  "-DGENERATOR=$<TARGET_FILE:uniform_lab_plane_bunch_generator>"
+  "-DCHECKER=$<TARGET_FILE:aprl_output_checks>"
+  "-DCARD=${APRL_VERIFY_CARDS}/release-algorithm.yaml.in" "-DVERSION=${PROJECT_VERSION}")
+set(APRL_TIME_INTEGRATOR_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/check_release_algorithm.cmake")
+aprl_required_test(required.algorithms.omitted-coupling ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-omitted-coupling" -DSHAPE=linear-binomial3
+  -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
+  -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+aprl_required_test(required.algorithms.staggered-auto ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-auto" -DSHAPE=linear-binomial3
+  -DSOURCE_TIME_INTEGRATOR=auto -DRESOLVED_SOURCE_TIME_INTEGRATOR=staggered-boris -DEXPECT_ACTIVE_ITERATIONS=0
+  -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+aprl_required_test(required.algorithms.midpoint-two ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-midpoint-two" -DSHAPE=linear-binomial3
+  -DSOURCE_TIME_INTEGRATOR=midpoint-two -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-two
+  -DEXPECT_ACTIVE_ITERATIONS=2 -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+aprl_required_mpi_test(required.algorithms.staggered-fallback ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-fallback" -DSHAPE=linear-binomial3
+  "-DRANKS=2" "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+  -DSOURCE_TIME_INTEGRATOR=auto -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
+  -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+aprl_required_test(required.algorithms.staggered-ineligible ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-ineligible" -DSHAPE=quintic-compensated
+  -DSOURCE_TIME_INTEGRATOR=staggered-boris "-DEXPECT_INTEGRATOR_ERROR=staggered-boris requires"
+  -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+aprl_required_mpi_test(required.algorithms.mpi-integrator-mismatch ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-mpi-integrator-mismatch" -DSHAPE=linear-binomial3
+  "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+  -DSOURCE_TIME_INTEGRATOR=midpoint-two -DEXPECT_MISMATCH=ON
+  "-DEXPECT_INTEGRATOR_ERROR=source_time_integrator must agree"
+  -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+set(APRL_FORWARD_ANALYTIC_MPI_TEST
+  ${CMAKE_COMMAND} "-DAPRL=$<TARGET_FILE:aprl>"
+    "-DGENERATOR=$<TARGET_FILE:uniform_lab_plane_bunch_generator>"
+    "-DCHECKER=$<TARGET_FILE:aprl_output_checks>"
+    "-DCARD=${APRL_VERIFY_CARDS}/staggered-mpi.yaml.in"
+    "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+    "-DMPIEXEC_PREFLAGS=${MPIEXEC_PREFLAGS}" "-DMPIEXEC_POSTFLAGS=${MPIEXEC_POSTFLAGS}")
+aprl_required_mpi_test(required.algorithms.staggered-mpi ${APRL_FORWARD_ANALYTIC_MPI_TEST}
+    "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-mpi"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/check_staggered_mpi.cmake")
+aprl_required_mpi_test(required.algorithms.planar-midpoint-mpi ${APRL_FORWARD_ANALYTIC_MPI_TEST}
+    "-DWORK=${APRL_VERIFY_WORK}/algorithm-planar-midpoint-mpi"
+    "-DSOURCE_TIME_INTEGRATOR=midpoint-two"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/check_staggered_mpi.cmake")
+set_tests_properties(required.algorithms.staggered-mpi required.algorithms.planar-midpoint-mpi
+  PROPERTIES PROCESSORS 4)
 aprl_required_test(required.cli.version $<TARGET_FILE:aprl> --version)
 string(REPLACE "." "[.]" APRL_VERSION_REGEX "${PROJECT_VERSION}")
 set_tests_properties(required.cli.version PROPERTIES PASS_REGULAR_EXPRESSION "APRL ${APRL_VERSION_REGEX}([\r\n]|$)")
