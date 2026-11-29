@@ -1118,7 +1118,8 @@ computational-frame seconds. When omitted, the analytic sample count is the
 configured number of Gaussian fringe fallback substeps. The Maxwell step and
 current deposition follow their ordinary cadence, and numerical fallback
 records its actual Boris substeps. Numerical midpoint screen inputs remain
-valid. The numerical staggered-Boris screen requires external-field substeps.
+valid. Numerical staggered Boris can use the screen with global prescribed-field
+substeps or per-element magnet refinement.
 
 Run the following on an analysis machine with NumPy and h5py to obtain selected complex field spectra from the saved waveform. Frequencies are in Hz.
 

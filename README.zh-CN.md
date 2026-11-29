@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-当前稳定 CPU 发行版为 **APRL 2.1.2**（`v2.1.2`），支持 MPI 和 OpenMP。可选用显式交错 Boris、固定两轮中点和解析平面波荡器推进。旧输入卡沿用收敛中点默认行为。 [发行说明](docs/releases/2.1.2.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
+当前稳定 CPU 发行版为 **APRL 2.1.3**（`v2.1.3`），支持 MPI 和 OpenMP。此版可选用解析轨道 LW 屏、二极铁高斯端场及磁元件独立粒子微步。旧输入卡沿用收敛中点默认行为。 [发行说明](docs/releases/2.1.3.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
 
 APRL 的英文全称为 **Accelerator Particles and Radiation in Lorentz
 Frames**。APRL 是采用 C++/MPI 实现的加速器粒子与辐射模拟程序，主可执行
@@ -57,7 +57,7 @@ mesh:
 w≈355仅是当前测试的资源取舍，不能宣称保留一电子一宏粒子的噪声。完整收支必须保留有符号端口、侧流、
 时间端盖、粒子输运及实记源/数值通道；计算系离散加和闭合不等于lab物理闭合。
 
-版本范围与复现入口见[发行说明及验收流程](docs/releases/2.1.2.md)和[发布审计](docs/zh_CN/RELEASE_AUDIT.md)。
+版本范围与复现入口见[发行说明及验收流程](docs/releases/2.1.3.md)和[发布审计](docs/zh_CN/RELEASE_AUDIT.md)。
 
 ## 适用范围
 

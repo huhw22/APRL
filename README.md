@@ -2,7 +2,7 @@
 
 [中文说明](README.zh-CN.md)
 
-The stable CPU release is **APRL 2.1.2** (`v2.1.2`). It supports MPI and OpenMP and adds opt-in staggered Boris, fixed two-round midpoint stepping, and analytic planar-undulator tracking. Existing input cards keep the converged midpoint default. See the [release notes](docs/releases/2.1.2.md) and the [100,000-electron beam example](examples/beam_cpml_100k/README.zh-CN.md).
+The stable CPU release is **APRL 2.1.3** (`v2.1.3`). It supports MPI and OpenMP. Version 2.1.3 adds optional LW screen sampling of analytic planar-undulator trajectories, Gaussian dipole fringes, and per-element particle microsteps. Existing input cards keep the converged midpoint default. See the [release notes](docs/releases/2.1.3.md) and the [100,000-electron beam example](examples/beam_cpml_100k/README.zh-CN.md).
 
 APRL is a C++/MPI program for accelerator-particle and radiation simulations
 in Lorentz-boosted frames. The primary executable is `aprl`. Electromagnetic
@@ -81,7 +81,7 @@ you intend to report. Retain signed field ports, side flux, time caps, particle
 transport and recorded source/numerical channels when checking energy; a closed
 boost-frame discrete sum is not proof of laboratory physical closure.
 
-See [release notes and acceptance procedure](docs/releases/2.1.2.md)
+See [release notes and acceptance procedure](docs/releases/2.1.3.md)
 and [release audit](docs/RELEASE_AUDIT.md) for scope and reproduction.
 
 ## Scope

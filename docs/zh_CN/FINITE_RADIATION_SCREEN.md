@@ -34,7 +34,7 @@ radiation_screen:
 
 选用 `mesh.source_time_integrator: staggered-boris` 和 `mesh.undulator_particle_pusher: forward-analytic` 时，有限距离屏会在已接受的解析轨道上取步内样点。可在 `radiation_screen` 内设置正的 `trajectory_substep_s`，单位为计算系秒，每个完整场步取向上取整后的等间隔轨迹段。省略时使用原高斯端场回退的整步子步数作为取样数。取样数受 `mesh.maximum_particle_substeps` 上限限制。这个参数只控制解析轨道的屏取样，端场和其他数值回退仍记录实际的 Boris 子步。
 
-开启屏后，Maxwell 场步、推进接受的轨道终点和电流沉积继续使用原场步。已有的数值中点屏输入仍可直接重放。显式的数值交错 Boris 屏需启用外场子步。解析波荡器的有限距离屏使用交错 Boris，普通网格场屏和粒子过面屏可以同时保留。
+开启屏后，Maxwell 场步、推进接受的轨道终点和电流沉积继续使用原场步。已有的数值中点屏输入仍可直接重放。数值交错 Boris 可通过全局外场子步或磁元件局部微步启用有限距离屏。解析波荡器的有限距离屏使用交错 Boris，普通网格场屏和粒子过面屏可以同时保留。
 
 交错推进在当前场时刻完成的自场半踢，其动量变化计入该步的首个屏轨迹段。留待下一场时刻的半踢在下一步记录。
 

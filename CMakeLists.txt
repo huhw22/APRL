@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 
 # APRL: Accelerator Particles and Radiation in Lorentz Frames.
-project(APRL VERSION 2.1.2 LANGUAGES C CXX)
+project(APRL VERSION 2.1.3 LANGUAGES C CXX)
 
 if(DEFINED APRL_GPU_BACKEND AND NOT APRL_GPU_BACKEND STREQUAL "NONE")
-  message(FATAL_ERROR "APRL 2.1.2 is the CPU release. See the gpu-test-20261129 tag for CUDA or DTK builds.")
+  message(FATAL_ERROR "APRL 2.1.3 is the CPU release. See the gpu-test-20261129 tag for CUDA or DTK builds.")
 endif()
 
 # An extracted source package can live inside an unrelated Git checkout.
