@@ -120,6 +120,16 @@ CPML 厚度不属于上述保护格：配置的两层 z CPML 单独加在推导�
 
 `particle_steps_per_undulator_period` 是最短波荡周期的最少 Boris 采样。读入并 boost 后，程序由任一粒子单个 Maxwell 步的最大实验室 z 前进量选择最小整数子步数。`maximum_particle_substeps` 是正成本上限，默认 4096；超出时硬错误并给出所需上限和场步/z 单元细化建议。
 
+旧卡省略 `mesh.source_time_integrator` 时沿用 `midpoint-converged`。显式设置 `auto` 可在适用配置下优先选择交错 Boris。不指定时间推进和旧耦合键时，单独启用 `forward-analytic` 也会走自动选择。
+
+`mesh.undulator_particle_pusher` 默认为 `boris`。对单个处方平面波荡器，可在 `mesh.source_time_integrator: staggered-boris` 下选择 `forward-analytic`。一个场步内，在两个自场半踢之间，近轴前向粒子在周期主体内通过解析积分推进，处方磁场为零的完整场步直接漂移。端场或超出解析适用范围的步使用 Boris。
+
+`mesh.undulator_fringe_max_substep_s: 1.5e-16` 将高斯端场的计算系微步上限设为 0.15 fs。此项仅用于 `forward-analytic`，固定用秒填写有限正数。CPU 和 GPU 共用 `max(1, ceil(场步 / 端场微步上限))`，启动日志记录设定上限、换算步数和实际微步。超过 `maximum_particle_substeps` 时启动报错。省略此项时沿用常规回退四倍、受 `maximum_particle_substeps` 限制的规则。
+
+纵向场网格可从计算系目标辐射波长每波长约 40 格开始，再按相位和带能加密验证。网格场、电流沉积和普通粒子屏按场步更新。CPU 显式交错推进支持多个 MPI rank，可使用原生场屏和普通粒子屏。跨纵向分片时，粒子携带半步动量标记和待补自场半踢时长。GPU 显式路径使用单 MPI rank，并将回退粒子按子步数分组。原多 rank 的 `auto` 输入卡省略 `forward-analytic` 时仍选择收敛中点推进。
+
+解析波荡器也可配合 `source_time_integrator: midpoint-two`。CPU 支持单个或多个 MPI rank，GPU 支持单个 MPI rank。每轮用能量速度半踢和解析外场映射试推，再按实际沉积弦匹配网格做功。GPU 批量试推满足取场和解析条件的完整步，将端点与外场做功传回主机核对。高斯端场、释放余步和未通过设备检查的轨道沿用 CPU 路径。两轮结束后可能仍有最终网格场与试算场的固定点残差。该组合要求匹配 x/z 三点核，支持普通场屏和粒子屏。设置 `APRL_PLANAR_WORK_AUDIT=1` 可在 CPU 或单进程 GPU 上记录完整内区轨迹的做功。多进程 CPU 使用相同设置，并把各 rank 的 `planar-work-rank-*.csv` 按步相加。审计以整个移动窗的物理边界为准。
+
 子步会沿轨道重采样解析实验室器件；网格 E/B 在外层场步内保持一次采样，电荷守恒沉积和探测输出使用场步起点到最终位置的弦。因此它提高规定器件轨道积分，不提高 Maxwell Nyquist、不分辨步内辐射电流，也不允许更粗辐射网格。示例中的 1 只用于冒烟，见[粒子子步](PARTICLE_SUBCYCLING.md)。
 
 `boost_gamma` 为整次运行选择一个恒定惯性系，可逐卡修改，但粒子进出元件时不会改变。随时间变化的 boost 是非惯性坐标，会破坏共享 Maxwell 网格及实验室元件/探测面世界线。平面波荡器中静磁偏转保持总实验室 gamma，却降低平均纵向速度；运行 `undulator_resonance INPUT.yaml [LAB_GAMMA]` 可得 `gamma_lab/sqrt(1+K^2/2)` 推荐，比较当前 boost 并估算穿过特征波荡器的盒内 z 漂移。

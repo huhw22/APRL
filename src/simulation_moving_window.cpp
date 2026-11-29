@@ -358,7 +358,9 @@ void Simulation::finishMovingWindowStep() {
   const double start=MPI_Wtime();
   migrateWindowObjects(particles_,[&](const RelativisticParticleSI& p){
     if(p.position[2]<globalOriginBox_[2]&&!p.frozen)throw std::runtime_error("Active particle fell behind moving inlet");
-    return ownerRank(p.position[2]);},rank_,size_,820,communicator_);
+    const int destination=ownerRank(p.position[2]);
+    if(destination!=rank_) recordStaggeredRankTransfer(p);
+    return destination;},rank_,size_,820,communicator_);
   const double upper=std::fma(static_cast<double>(globalGeometry_.nz),globalGeometry_.dz,globalOriginBox_[2]);
   std::size_t retained=0;
   for(const auto& p:pmlCarriers_) {

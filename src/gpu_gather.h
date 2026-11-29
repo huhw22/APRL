@@ -3,6 +3,7 @@
 
 #include "conservative_particle_step.h"
 #include "gpu_deposit.h"
+#include "prescribed_planar_undulator.h"
 #include <cstddef>
 #include <memory>
 #include <functional>
@@ -32,6 +33,9 @@ struct GatherBox {
 
 struct TrialSeed {
   double x[3],u[3],externalE[3],externalB[3],charge,mass;
+  // A newly active leapfrog particle arrives at the integer field time.
+  bool fresh=false;
+  double previousSelfHalf=0.;
 };
 struct TrialState { double x[3],u[3]; };
 struct TrialDomain {
@@ -60,8 +64,23 @@ public:
                const conservative_orbit::TrialDipole& dipole,
                const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume,
                bool keepOnDevice=false);
+  bool advancePrescribed(double time,double dt,unsigned steps,double lightSpeed,std::size_t count,
+               const conservative_orbit::TrialDipole& dipole,
+               const prescribed_orbit::BoostedPlanarUndulator& planar,
+               const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume,
+               bool keepOnDevice=false);
+  // One work-matched endpoint per row. A NaN first coordinate requests host
+  // replay. The work scalar is the change in gamma during the external map.
+  bool advanceForwardPlanarMidpoint(double time,double dt,double lightSpeed,std::size_t count,
+                            const prescribed_orbit::BoostedPlanarUndulator& planar,
+                            const std::function<void(std::size_t,std::size_t,const TrialState*,
+                                                     const double*)>& consume);
+  bool advanceLeapfrog(double dt,double lightSpeed,std::size_t count);
+  bool advanceSplitLeapfrog(double time,double dt,unsigned steps,double lightSpeed,std::size_t count,
+                            const prescribed_orbit::BoostedPlanarUndulator&,unsigned fringeSteps=0);
   bool certifyInterior(const TrialDomain&,TrialBounds&,std::vector<BoundaryOrbit>&);
   void downloadStates(std::vector<TrialState>&) const;
+  void downloadEndpoints(std::vector<TrialState>&);
   void downloadRows(std::size_t first,std::size_t count,TrialState* result) const;
   ResidentOrbits resident() const;
   void downloadFields(GatherFields* fields,std::size_t count,bool previous) const;
@@ -77,6 +96,9 @@ private:
 // host sampler (including its full physical boundary and MPI semantics).
 // With residentOrigin the rows are the preceding successful trial in the same
 // order. The gather then reconstructs coordinates from device endpoints.
+// With no oldElectric the caller supplies integer-time host E and centered
+// host B, with the same values also available from a complete resident pair.
+// A degenerate chord gathers a point for leapfrog.
 bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric,
                       const GatherBox& box, const GatherChord* chords,
                       GatherFields* result, std::size_t count,TrialOrbits* cache=nullptr,

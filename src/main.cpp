@@ -29,10 +29,12 @@ int main(int argc, char** argv)
     {
       std::cout << "APRL " << APRL_VERSION << "\nUsage: aprl <configuration.yaml>\n"
         "APRL_USE_GPU=1 selects accelerators in a CUDA or HIP build.\n"
-        "Particle algorithms (mesh.longitudinal_shape):\n"
-        "  linear-binomial3     energy-conserving three-point (default)\n"
-        "  quintic-compensated  energy-conserving quintic compensation\n"
-        "Both use particle_coupling: conservative-source.\n"
+        "Source time integration (mesh.source_time_integrator):\n"
+        "  auto                 prefer staggered Boris on supported configurations\n"
+        "  staggered-boris      explicit half-step momentum and charge-matched current\n"
+        "  midpoint-two         two midpoint coupling trials\n"
+        "  midpoint-converged   original midpoint stopping tolerance\n"
+        "Source shapes (mesh.longitudinal_shape): linear-binomial3 (default) or quintic-compensated.\n"
         "The three-point kernel also smooths x by default (mesh.transverse_x_shape).\n"
         "Moving-window CPML startup: standard, osiris or left-20056 (prepared inputs).\n";
       return 0;

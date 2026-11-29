@@ -21,7 +21,7 @@ aprl::SimulationConfig load(const std::string& source,
   return aprl::YamlConfigLoader::loadFile("algorithm-policy.yaml");
 }
 void check(const aprl::MeshConfig& mesh, bool quintic) {
-  require(mesh.conservativeSourceCoupling, "Coupling fell back to Boris");
+  require(mesh.conservativeSourceCoupling, "Matched source coupling was disabled");
   require(mesh.transverseXBinomial3 == !quintic, "Unexpected default transverse kernel");
   require(!mesh.longitudinalNotch, "Retired seven-point kernel enabled");
   require(mesh.longitudinalQuintic == quintic &&
@@ -65,16 +65,52 @@ int main(int argc, char** argv) {
     checkScreenWindow(source);
     check(aprl::MeshConfig(), false);
     check(load(source, "").mesh, false);
-    check(load(source, "  particle_coupling: conservative-source\n"
-                       "  longitudinal_shape: linear-binomial3\n").mesh, false);
+    using aprl::SourceTimeIntegrator;
+    require(aprl::MeshConfig().sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged &&
+            load(source, "").mesh.sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged,
+            "An older card without a source time integrator should retain converged midpoint");
+    const auto legacy = load(source, "  particle_coupling: conservative-source\n"
+                                     "  longitudinal_shape: linear-binomial3\n").mesh;
+    check(legacy, false);
+    require(legacy.sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged,
+            "Existing conservative-source card lost converged midpoint");
+    require(load(source, "  particle_coupling: conservative-source\n"
+                         "  source_time_integrator: auto\n")
+              .mesh.sourceTimeIntegrator == SourceTimeIntegrator::Auto,
+            "Explicit auto should override the legacy selector");
+    require(load(source, "  particle_coupling: conservative-source\n"
+                         "  source_time_integrator: midpoint-two\n")
+              .mesh.sourceTimeIntegrator == SourceTimeIntegrator::MidpointTwo,
+            "Explicit midpoint-two should override the legacy selector");
+    require(load(source, "  source_time_integrator: staggered-boris\n")
+              .mesh.sourceTimeIntegrator == SourceTimeIntegrator::StaggeredBoris,
+            "Explicit staggered Boris selection was ignored");
+    require(load(source, "  source_time_integrator: midpoint-converged\n")
+              .mesh.sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged,
+            "Explicit converged midpoint selection was ignored");
+    reject(source, "  source_time_integrator: invalid\n", "source_time_integrator must be");
+    const std::string analytic = "  undulator_particle_pusher: forward-analytic\n";
+    const std::string fringeLimit = "  undulator_fringe_max_substep_s: ";
+    require(load(source, analytic).mesh.sourceTimeIntegrator == SourceTimeIntegrator::Auto,
+            "Selecting the analytic pusher alone should use the automatic integrator");
+    require(load(source, analytic).mesh.undulatorFringeMaxSubstepS == 0.0,
+            "Omitting the fringe step limit should keep the legacy policy");
+    require(load(source, analytic + fringeLimit + "1.5e-16\n")
+              .mesh.undulatorFringeMaxSubstepS == 1.5e-16,
+            "The fringe step limit must be interpreted in seconds");
+    reject(source, fringeLimit + "1.5e-16\n", "requires undulator_particle_pusher: forward-analytic");
+    reject(source, analytic + fringeLimit + "0\n", "must be positive");
+    reject(source, analytic + fringeLimit + "-1.5e-16\n", "must be positive");
+    reject(source, analytic + fringeLimit + ".inf\n", "must be finite");
+    reject(source, analytic + fringeLimit + ".nan\n", "must be finite");
     check(load(source, "  longitudinal_shape: quintic-compensated\n").mesh, true);
     require(!load(source, "  transverse_x_shape: linear\n").mesh.transverseXBinomial3,
             "Explicit linear x basis was ignored");
     reject(source, "  transverse_x_shape: invalid\n", "transverse_x_shape must be");
     reject(source, "  longitudinal_shape: quintic-compensated\n  transverse_x_shape: linear-binomial3\n",
            "requires conservative-source and longitudinal_shape");
-    reject(source, "  particle_coupling: boris\n", "no longer supported");
-    reject(source, "  particle_coupling: invalid\n", "APRL 2.1 supports only");
+    reject(source, "  particle_coupling: boris\n", "source_time_integrator: staggered-boris");
+    reject(source, "  particle_coupling: invalid\n", "particle_coupling accepts only");
     reject(source, "  longitudinal_shape: linear\n", "no longer supported");
     reject(source, "  longitudinal_shape: linear-notch\n", "no longer supported");
     reject(source, "  longitudinal_shape: invalid\n", "APRL 2.1 longitudinal_shape");
@@ -84,7 +120,7 @@ int main(int argc, char** argv) {
     filtered.replace(at, std::string("current_filter: none").size(),
                      "current_filter: compensated-bilinear");
     reject(filtered, "", "APRL 2.1 requires current_filter: none");
-    std::cout << "APRL 2.1 algorithm defaults, both supported choices, and retired-option rejection passed\n";
+    std::cout << "Algorithm defaults, source time integrators, and retired-option rejection passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

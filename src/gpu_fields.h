@@ -19,6 +19,11 @@ namespace aprl
     void materializeCowanMagnetic(EBFieldGrid&);
     void abandonCowanMagnetic(EBFieldGrid&) noexcept;
     bool residentCowanMagnetic(const EBFieldGrid&,const double* (&values)[3]);
+    // Save the incoming B half layer over the particle force support.
+    // Refresh that same host support for held release and boundary fallback.
+    bool saveCowanLeapfrogMagnetic(EBFieldGrid&,const MagneticHostBox&);
+    bool residentCowanLeapfrogMagnetic(const EBFieldGrid&,const double* (&previous)[3],
+                                      MagneticHostBox (&boxes)[3]);
     bool residentCowanElectric(const EBFieldGrid&,double* (&candidate)[3],const double* (&old)[3]);
     bool cowanElectricHostBox(const EBFieldGrid&,MagneticHostBox&);
     double* cowanElectricScratch(const EBFieldGrid&,std::size_t& capacity);

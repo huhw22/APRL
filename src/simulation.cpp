@@ -163,7 +163,9 @@ namespace aprl
       std::uint64_t id;
       std::uint64_t sourceId;
       unsigned char frozen;
+      unsigned char leapfrogHalfStep;
       Double frozenBetaZ;
+      Double deferredSelfHalf;
     };
 
     struct TransferPacket
@@ -202,7 +204,9 @@ namespace aprl
       packet.id = particle.id;
       packet.sourceId = particle.sourceId;
       packet.frozen = particle.frozen ? 1 : 0;
+      packet.leapfrogHalfStep = particle.leapfrogHalfStep ? 1 : 0;
       packet.frozenBetaZ = particle.frozenBetaZ;
+      packet.deferredSelfHalf = particle.deferredSelfHalf;
       return packet;
     }
 
@@ -221,7 +225,9 @@ namespace aprl
       particle.id = packet.id;
       particle.sourceId = packet.sourceId;
       particle.frozen = packet.frozen != 0;
+      particle.leapfrogHalfStep = packet.leapfrogHalfStep != 0;
       particle.frozenBetaZ = packet.frozenBetaZ;
+      particle.deferredSelfHalf = packet.deferredSelfHalf;
       return particle;
     }
 
@@ -342,6 +348,7 @@ namespace aprl
       trajectoryWriter_(), energyLedgerWriter_(), lastEnergyLedgerRecord_(),
       trajectoryRhythmSI_(0.0), nextTrajectorySampleTime_(0.0),
       trajectorySamplesSinceFlush_(0), particleSubsteps_(1),
+      undulatorFringeSubsteps_(0),
       energyLedgerPrescribedWork_(0.0L),
       energyLedgerBoundarySourceWork_(0.0L),
       energyLedgerBoundarySourceAbsWork_(0.0L),
@@ -363,6 +370,7 @@ namespace aprl
       localLostParticles_(0), lostParticles_(0),
       ballisticBoundaryEntries_(0), frozenPlaneActivations_(0),
       crossRankActivationPushes_(0),
+      staggeredRankTransfers_{},
       boundaryInjectionWorkSamples_(),
       retirementEntryCount_(0), retirementEntryCharge_(0.0),
       retirementExitCount_(0), retirementExitResidualCharge_(0.0),
@@ -472,13 +480,20 @@ namespace aprl
           throw std::invalid_argument("MPI particle balance requires single-thread conservative-source moving window without legacy geometry probes");}}
     const Double initializationStart = performanceNow();
     initialize();
+    const bool leapfrog=config_.mesh.sourceTimeIntegrator==SourceTimeIntegrator::StaggeredBoris;
     if(config_.mesh.conservativeSourceCoupling) {
       if(incident_)throw std::invalid_argument("conservative-source does not support incident waves");
-      sourceCoupling_.reset(new ConservativeSourceCoupling(communicator_,config_.mesh.movingWindow.referenceDirectory,config_.mesh.longitudinalQuintic,config_.mesh.longitudinalNotch,config_.mesh.longitudinalBinomial3,config_.mesh.particleBalance.enabled,config_.mesh.oneWaySourceDiagnostic,config_.mesh.transverseXBinomial3));
+      sourceCoupling_.reset(new ConservativeSourceCoupling(communicator_,config_.mesh.movingWindow.referenceDirectory,config_.mesh.longitudinalQuintic,config_.mesh.longitudinalNotch,config_.mesh.longitudinalBinomial3,config_.mesh.particleBalance.enabled,config_.mesh.oneWaySourceDiagnostic,config_.mesh.transverseXBinomial3,leapfrog));
       if(config_.mesh.transverseXBinomial3)logRoot(communicator_,"[x-source] x_binomial3=1; transverse current and charge weights [1,2,1]/4; matched particle and reference fields");
       if(config_.mesh.longitudinalNotch)logRoot(communicator_,"[source-coupling] linear-notch: matched seven-point charge/current/electric source shape and magnetic gather; F=1-sin^6(kz*dz/2); Cowan curls/dt unchanged");
       if(config_.mesh.longitudinalBinomial3)logRoot(communicator_,"[source-coupling] linear-binomial3: matched three-point charge/current/electric source shape and magnetic gather; F=cos^2(kz*dz/2); Cowan curls/dt unchanged");
-      logRoot(communicator_,"[source-coupling] conservative-source; original release/migration/detectors; transactional trials and converged substep replay; original Cowan curls and committed CPML history once per step");
+      logRoot(communicator_,std::string("[source-coupling] time_integrator=")+
+        sourceTimeIntegratorName(config_.mesh.sourceTimeIntegrator)+
+        (leapfrog
+          ? (undulatorFringeSubsteps_ ? "; forward analytic undulator and local Boris fallback"
+             : particleSubsteps_==1 ? "; integer-time E/B gather, half-step momentum, one drift and deposit"
+                                   : "; integer-time self-field gather, prescribed substeps and one chord deposit")
+          : "; midpoint trials and accepted substep replay"));
       if(config_.mesh.oneWaySourceDiagnostic)logRoot(communicator_,"[one-way-source] VALIDATION ONLY: prescribed device forces and real F3/Maxwell current remain active; grid E/B do not act on particles. Passive grid work and equal-opposite controller work are recorded separately after field commit; original closed-system ledger is not a physical conservation gate.");
     }
     if(geometryAuditDirectory) {
@@ -549,7 +564,7 @@ namespace aprl
       !incident_ && !detectors_ && !radiationScreen_ && !config_.energyLedger.enabled &&
       !config_.trajectory.enabled && !config_.mesh.particleBalance.enabled && !checkpointEnabled_ &&
       !inletConstraintProbe && !fieldStageAudit && !gridWorkAudit && !discreteLedger &&
-      !particleWorkGeometry_;
+      !particleWorkGeometry_ && !sourceCoupling_->planarWorkAuditEnabled();
     MagneticHostScope magneticHost{keepMagnetic ? fields_.get() : nullptr};
     const bool keepElectric=keepMagnetic && !config_.mesh.oneWaySourceDiagnostic &&
       !ParticleForceProbe::enabled() && !std::getenv("APRL_PARTICLE_MOMENTUM_PROBE") &&
@@ -590,12 +605,22 @@ namespace aprl
 #ifdef APRL_HAS_GPU
             if (sourceCoupling_ && !incident_) {
               gpu::MagneticHostBox box;
-              const bool useBox=keepMagnetic && magneticParticleBox(
+              bool useBox=keepMagnetic && magneticParticleBox(
                 particles_,localOriginBox_,localGeometry_,particleSubsteps_,box);
+              if(leapfrog) {
+                useBox=useBox && gpu::saveCowanLeapfrogMagnetic(*fields_,box);
+                if(useBox) sourceCoupling_->saveLeapfrogMagneticPatch(*fields_,box);
+                else {
+                  if(gpu::enabled()) gpu::materializeCowanMagnetic(*fields_);
+                  sourceCoupling_->saveLeapfrogMagnetic(*fields_);
+                }
+              }
               preparedVacuumCurl=movingWindow_->fields->prepareGpuVacuumCurl(
                 *fields_,physicalHalo,useBox ? &box : nullptr,
                 useBox && keepElectric && pmlCarriers_.empty() && retirementCarriers_.empty());
             }
+#else
+            if(leapfrog) sourceCoupling_->saveLeapfrogMagnetic(*fields_);
 #endif
             if (!preparedVacuumCurl) halo_->advanceMagnetic(*fields_, physicalHalo);
           }
@@ -628,13 +653,15 @@ namespace aprl
           movingWindow_->particleHalo->clear(*fields_);
         stageStart = performanceNow();
         communicationStart = halo_->communicationSeconds();
-        if(sourceCoupling_)commitConservativeElectric();
+        if(sourceCoupling_)commitConservativeElectric(preparedVacuumCurl);
         else halo_->advanceElectric(*fields_, config_.mesh.currentFilter);
         if (incident_)
           incident_->correctAfterElectricUpdate(
             *fields_, sources_, localOriginBox_, timeBoxSI_, frame_);
         if(config_.mesh.movingWindow.referenceSurfaceCurrent)
           finishMovingTransverseReferenceCurrent();
+        if(sourceCoupling_)
+          sourceCoupling_->auditPlanarWork(step_+1, globalGeometry_, globalOriginBox_);
         if(inletConstraintProbe)inletConstraintProbe->finish(*fields_,particles_,localOriginBox_);
         if(gridWorkAudit) gridWorkAudit->complete(*fields_);
         if(discreteLedger)discreteLedger->finishElectric(*fields_);
@@ -793,6 +820,96 @@ namespace aprl
     else
       loadCheckpointGeometry();
     if (config_.mesh.movingWindow.enabled) initializeMovingWindow();
+    if (config_.mesh.conservativeSourceCoupling) {
+      auto& mode=config_.mesh.sourceTimeIntegrator;
+      const int requested=static_cast<int>(mode);
+      int minRequested,maxRequested;
+      MPI_Allreduce(&requested,&minRequested,1,MPI_INT,MPI_MIN,communicator_);
+      MPI_Allreduce(&requested,&maxRequested,1,MPI_INT,MPI_MAX,communicator_);
+      if(minRequested!=maxRequested)
+        throw std::invalid_argument("source_time_integrator must agree on every MPI rank");
+      bool supportsLeapfrogRanks=true;
+#ifdef APRL_HAS_GPU
+      supportsLeapfrogRanks=size_==1 || !gpu::enabled();
+#endif
+      const bool supportsLeapfrog=supportsLeapfrogRanks &&
+        config_.mesh.longitudinalBinomial3 && config_.mesh.transverseXBinomial3 &&
+        !config_.mesh.oneWaySourceDiagnostic && !config_.mesh.particleBalance.enabled &&
+        config_.radiationScreenFile.empty() && !ParticleForceProbe::enabled() &&
+        !std::getenv("APRL_PARTICLE_MOMENTUM_PROBE");
+      const bool supportsSplitDiagnostics=!config_.energyLedger.enabled &&
+        !config_.trajectory.enabled && config_.detectors.energyPlanes.empty() &&
+        !config_.detectors.substepParticlePlanes;
+      const bool forwardAnalytic=config_.mesh.forwardAnalyticUndulator;
+      const bool needsSplit=particleSubsteps_>1 || forwardAnalytic;
+      const bool needsOrdinaryDiagnostics=needsSplit || size_>1;
+      if (mode==SourceTimeIntegrator::Auto)
+        // Retain the midpoint default on MPI cards unless analytic is requested.
+        mode=(size_==1 || forwardAnalytic) && supportsLeapfrog &&
+          (!needsOrdinaryDiagnostics || supportsSplitDiagnostics)
+          ? SourceTimeIntegrator::StaggeredBoris : SourceTimeIntegrator::MidpointConverged;
+      const char* workAudit=std::getenv("APRL_PLANAR_WORK_AUDIT");
+      if (workAudit && std::string(workAudit)=="1" &&
+          (!sources_.solePrescribedPlanarUndulator() ||
+           (mode==SourceTimeIntegrator::StaggeredBoris && !needsSplit)))
+        throw std::invalid_argument("Planar work audit requires one prescribed planar undulator "
+          "and midpoint or split staggered propagation");
+#ifdef APRL_HAS_GPU
+      if (workAudit && std::string(workAudit)=="1" && gpu::enabled() &&
+          (!forwardAnalytic || mode!=SourceTimeIntegrator::MidpointTwo))
+        throw std::invalid_argument("GPU planar work audit requires forward-analytic midpoint-two");
+#endif
+      if (forwardAnalytic) {
+        if (!supportsLeapfrog || !supportsSplitDiagnostics || !sources_.solePrescribedPlanarUndulator() ||
+            (mode!=SourceTimeIntegrator::StaggeredBoris && mode!=SourceTimeIntegrator::MidpointTwo))
+          throw std::invalid_argument("forward-analytic requires matched x/z three-point shapes, "
+            "one prescribed planar undulator, ordinary diagnostics, and staggered-boris "
+            "or midpoint-two (single rank on GPU)");
+        const unsigned limit = config_.mesh.maximumParticleSubsteps;
+        const Double fringeMaxStep = config_.mesh.undulatorFringeMaxSubstepS;
+        const Double fieldStep = globalGeometry_.dt;
+        if (fringeMaxStep > 0.0) {
+          const long double required = std::max(1.0L,
+            std::ceil(static_cast<long double>(fieldStep) / fringeMaxStep));
+          if (required > limit) {
+            std::ostringstream message;
+            message << std::setprecision(17)
+                    << "mesh.undulator_fringe_max_substep_s=" << fringeMaxStep
+                    << " requires " << required << " Gaussian fringe substeps for a field step of "
+                    << fieldStep << " s, above mesh.maximum_particle_substeps=" << limit;
+            throw std::runtime_error(message.str());
+          }
+          undulatorFringeSubsteps_ = static_cast<unsigned>(required);
+        } else {
+          undulatorFringeSubsteps_ = particleSubsteps_ > limit / 4 ? limit : 4 * particleSubsteps_;
+        }
+        std::ostringstream message;
+        message << "[external-split] forward-analytic undulator; ordinary fallback="
+                << particleSubsteps_ << ", Gaussian fringe fallback="
+                << undulatorFringeSubsteps_ << " numerical substeps per full field step";
+        if (fringeMaxStep > 0.0)
+          message << std::setprecision(17)
+                  << "; field step=" << fieldStep << " s, fringe microstep="
+                  << fieldStep / undulatorFringeSubsteps_
+                  << " s, configured maximum=" << fringeMaxStep << " s";
+        logRoot(communicator_, message.str());
+      }
+      if (mode==SourceTimeIntegrator::StaggeredBoris) {
+        if(!supportsLeapfrog) throw std::invalid_argument("staggered-boris requires "
+          "matched x/z linear-binomial3, native detectors, self-consistent feedback, "
+          "and one MPI rank when GPU is enabled");
+        if(needsOrdinaryDiagnostics) {
+          if(!supportsSplitDiagnostics)
+            throw std::invalid_argument("Staggered Boris with external substeps or MPI "
+              "supports native field and ordinary particle planes");
+          if (needsSplit && !forwardAnalytic) {
+            logRoot(communicator_,"[external-split] Known self-field half kicks surround " +
+              std::to_string(particleSubsteps_) +
+              " prescribed-field Boris substeps per field step; exact release remainder width");
+          }
+        }
+      }
+    }
     runMetadata_ = initializeRunMetadata(config_, communicator_,
       hasLongitudinalLayoutReport_ ? &longitudinalLayoutReport_ : NULL);
     validateAndReportRadiationResolution();
@@ -3669,7 +3786,9 @@ namespace aprl
       }
     for (std::size_t index = 0; index < particles_.size(); ++index)
       {
-        const RelativisticParticleSI& particle = particles_[index];
+        const RelativisticParticleSI& particle = (sourceCoupling_ && sourceCoupling_->explicitLeapfrog() ?
+             sourceCoupling_->leapfrogSynchronizedParticle(particles_[index],localOriginBox_,sources_,frame_,timeBoxSI_) :
+             particles_[index]);
         const Double gammaBox =
           BoostFrameTransform::gammaFromProperVelocity(
             particle.properVelocity);
@@ -3783,7 +3902,9 @@ namespace aprl
     if (weight > 0.0L)
       for (std::size_t index = 0; index < particles_.size(); ++index)
         {
-          const RelativisticParticleSI& particle = particles_[index];
+          const RelativisticParticleSI& particle = (sourceCoupling_ && sourceCoupling_->explicitLeapfrog() ?
+             sourceCoupling_->leapfrogSynchronizedParticle(particles_[index],localOriginBox_,sources_,frame_,timeBoxSI_) :
+             particles_[index]);
           const long double represented =
             static_cast<long double>(particle.mass) /
             static_cast<long double>(SI::electronMass);
@@ -4073,7 +4194,9 @@ namespace aprl
     if (!trajectoryWriter_.isOpen()) return;
     for (std::size_t index = 0; index < particles_.size(); ++index)
       appendTrajectoryEvent(
-        particles_[index], timeBoxSI_, TrajectoryEvent::Sample,
+        (sourceCoupling_ && sourceCoupling_->explicitLeapfrog() ?
+             sourceCoupling_->leapfrogSynchronizedParticle(particles_[index],localOriginBox_,sources_,frame_,timeBoxSI_) :
+             particles_[index]), timeBoxSI_, TrajectoryEvent::Sample,
         ParticleBoundaryFace::LowerX);
     if (config_.runtime.interactive())
       {
@@ -4241,6 +4364,15 @@ namespace aprl
     particles_.reserve(receivePackets.size());
     for (std::size_t index = 0; index < receivePackets.size(); ++index)
       particles_.push_back(unpackParticle(receivePackets[index]));
+  }
+
+  void Simulation::recordStaggeredRankTransfer(const RelativisticParticleSI& particle)
+  {
+    if (!particle.leapfrogHalfStep) return;
+    ++staggeredRankTransfers_[0];
+    if (particle.deferredSelfHalf > 0.0 &&
+        particle.deferredSelfHalf < 0.5 * globalGeometry_.dt)
+      ++staggeredRankTransfers_[1];
   }
 
   void Simulation::pushDepositAndMigrate()
@@ -5032,7 +5164,7 @@ namespace aprl
     const bool plainTrial = !config_.energyLedger.enabled && !detectors_ &&
       !radiationScreen_ && !particleWorkGeometry_;
 #ifdef APRL_HAS_GPU
-    if (sourceCoupling_) {
+    if (sourceCoupling_ && !sourceCoupling_->explicitLeapfrog()) {
       if (plainTrial && classifyInterior && size_==1 && pmlCarriers_.empty() &&
           retirementCarriers_.empty() && sourceCoupling_->tryCommitInterior(
               particles_,sources_,frame_,timeBoxSI_,globalGeometry_.dt,particleSubsteps_)) {
@@ -5426,6 +5558,7 @@ namespace aprl
                            TrajectoryEvent::RetirementEntry);
             const bool fullLongitudinalHandoff = hasTerminalEvent &&
               conservativeLongitudinalHandoff(diagnosticHit,particle.position);
+            const bool staggered = sourceCoupling_ && sourceCoupling_->explicitLeapfrog();
             if (config_.energyLedger.enabled)
               energyLedgerPrescribedWork_ +=
                 static_cast<long double>(prescribedWork) *
@@ -5448,10 +5581,19 @@ namespace aprl
                         diagnosticHit.position,
                         diagnosticBoundaryHits.entersCpml &&
                         std::abs(diagnosticBoundaryHits.cpmlHit.fraction-terminalFraction)<=crossingTolerance);
-                    const ParticleEnergyMoment removed = fullLongitudinalHandoff ?
-                      ParticleEnergyMoment::sample(particle,frame_) : result.auditTrace.at(
-                        diagnosticTime, particle, frame_);
+                    const Double removalTime = fullLongitudinalHandoff
+                      ? timeBoxSI_ + globalGeometry_.dt : diagnosticTime;
+                    const ParticleEnergyMoment removed = fullLongitudinalHandoff && !staggered
+                      ? ParticleEnergyMoment::sample(particle,frame_)
+                      : result.auditTrace.at(removalTime, particle, frame_);
                     energyLedgerRemovedMoment_.add(removed);
+                    if (staggered)
+                      {
+                        energyLedgerRemovedKinetic_ += removed.kineticBox;
+                        energyLedgerRemovedTotal_ += removed.totalBox;
+                      }
+                    else
+                      {
                     const RelativisticParticleSI& beginning = particles_[index];
                     const Double gammaBeginning =
                       BoostFrameTransform::gammaFromProperVelocity(
@@ -5476,6 +5618,7 @@ namespace aprl
                     energyLedgerRemovedTotal_ += rest *
                       (static_cast<long double>(gammaBeginning) + fraction *
                        static_cast<long double>(gammaEnd - gammaBeginning));
+                      }
                     ++energyLedgerRemovedMacroparticles_;
                   }
               }
@@ -5501,15 +5644,22 @@ namespace aprl
                 detectors_->captureSubstepParticleStep(activeStart,diagnosticEnd,
                   activeStartTime,diagnosticTime);
             }
-            if (detectors_ && hasActiveSegment &&
-                activeStartTime < diagnosticTime)
-              detectors_->captureParticleStep(
-                activeStart, diagnosticEnd,
-                activeStartTime, diagnosticTime);
+            auto diagnosticBeginning=activeStart;
+            if (staggered && hasActiveSegment && activeStartTime < diagnosticTime &&
+                (!config_.detectors.particlePlanes.empty() || config_.trajectory.enabled))
+              sourceCoupling_->leapfrogPlaneMomenta(diagnosticBeginning,diagnosticEnd,
+                  hasTerminalEvent ? terminalFraction : 1.);
+            if (detectors_ && hasActiveSegment && activeStartTime < diagnosticTime) {
+              detectors_->captureParticleStep(diagnosticBeginning,diagnosticEnd,
+                activeStartTime,diagnosticTime);
+            }
             if (hasTerminalEvent && config_.trajectory.enabled)
               {
+                auto terminal = fullLongitudinalHandoff ? particle : diagnosticEnd;
+                if (staggered && fullLongitudinalHandoff && hasActiveSegment)
+                  sourceCoupling_->leapfrogPlaneMomenta(diagnosticBeginning,terminal,1.);
                 appendTrajectoryEvent(
-                  fullLongitudinalHandoff ? particle : diagnosticEnd,
+                  terminal,
                   fullLongitudinalHandoff ? timeBoxSI_+globalGeometry_.dt : diagnosticTime,
                   terminalEvent, diagnosticHit.face);
               }
@@ -5553,6 +5703,7 @@ namespace aprl
               activationKink[axis] = transfer.activationKink[axis];
           if (!transfer.pendingActivePush)
             {
+              recordStaggeredRankTransfer(particle);
               processActiveSegment(
                 particle, segmentStart, transfer.segmentStartFraction, false,
                 transfer.hasActivationKink ? &activationKink : 0,
@@ -5607,10 +5758,13 @@ namespace aprl
                     auditEnabled ? &auditTrace : NULL);
             }
           Double auditStop = timeBoxSI_ + globalGeometry_.dt;
+          Double terminalFraction = 1.0;
           bool auditTerminal = false;
           bool fullLongitudinalHandoff = false, handoffCarrier = false;
           ParticleBoundaryHit auditHit;
-          if (auditEnabled && !config_.mesh.ballisticOutsideTransverse) {
+          const bool staggeredPlane = detectors_ && !config_.detectors.particlePlanes.empty() &&
+            sourceCoupling_ && sourceCoupling_->explicitLeapfrog();
+          if ((auditEnabled || staggeredPlane) && !config_.mesh.ballisticOutsideTransverse) {
             ParticleBoundaryHit cpml, outer, retirement;
             const bool entersCpml = config_.mesh.movingWindow.enabled ?
               firstMovingWindowEntry(activeStart.position,activeEnd.position,
@@ -5621,15 +5775,14 @@ namespace aprl
             const bool entersRetirement = labPlaneCrossing(activeStart.position,
               activeEnd.position,transfer.activationKinkFraction,
               config_.particleRetirement.entranceZ,retirement);
-            Double fraction = 1.;
             const auto selectAudit = [&](bool hit, const ParticleBoundaryHit& crossing, bool carrier) {
-              if (hit && crossing.fraction <= fraction + crossingTolerance) {
-                auditTerminal=true; fraction=crossing.fraction;auditHit=crossing;handoffCarrier=carrier;
+              if (hit && crossing.fraction <= terminalFraction + crossingTolerance) {
+                auditTerminal=true; terminalFraction=crossing.fraction;auditHit=crossing;handoffCarrier=carrier;
               }
             };
             selectAudit(exitsOuter,outer,false); selectAudit(entersCpml,cpml,true);
             selectAudit(entersRetirement,retirement,false);
-            if (auditTerminal) auditStop=activeStartTime+fraction*remaining;
+            if (auditTerminal) auditStop=activeStartTime+terminalFraction*remaining;
             fullLongitudinalHandoff=auditTerminal&&conservativeLongitudinalHandoff(auditHit,activeEnd.position);
           }
           if (radiationScreen_)
@@ -5667,9 +5820,24 @@ namespace aprl
             }
           }
           if (detectors_ && remaining > 0.0)
-            detectors_->captureParticleStep(
-              activeStart, activeEnd, activeStartTime,
-              timeBoxSI_ + globalGeometry_.dt);
+            {
+              if (staggeredPlane)
+                {
+                  if (auditStop > activeStartTime)
+                    {
+                      auto diagnosticBeginning = activeStart;
+                      auto diagnosticEnd = activeEnd;
+                      if (auditTerminal) diagnosticEnd.position = auditHit.position;
+                      sourceCoupling_->leapfrogPlaneMomenta(diagnosticBeginning,
+                        diagnosticEnd, terminalFraction);
+                      detectors_->captureParticleStep(diagnosticBeginning,
+                        diagnosticEnd, activeStartTime, auditStop);
+                    }
+                }
+              else
+                detectors_->captureParticleStep(activeStart, activeEnd,
+                  activeStartTime, timeBoxSI_ + globalGeometry_.dt);
+            }
           processActiveSegment(
             activeEnd, activeStart.position,
             transfer.activationKinkFraction, false, 0, 0.0, false, 0);
@@ -5760,6 +5928,15 @@ namespace aprl
 
   void Simulation::reportParticleBoundaryLosses() const
   {
+    if (size_ > 1 && sourceCoupling_ && sourceCoupling_->explicitLeapfrog())
+      {
+        unsigned long long total[2] = {};
+        MPI_Reduce(staggeredRankTransfers_, total, 2, MPI_UNSIGNED_LONG_LONG,
+          MPI_SUM, 0, communicator_);
+        if (rank_ == 0)
+          logRoot(communicator_, "[staggered-migration] rank_transfers=" +
+            std::to_string(total[0]) + " deferred_partial_half=" + std::to_string(total[1]));
+      }
     if (config_.reference.frozenLabPlaneInjection)
       {
         const unsigned long long localFrozen = static_cast<unsigned long long>(

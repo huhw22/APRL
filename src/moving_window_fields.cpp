@@ -374,7 +374,7 @@ struct MovingWindowFields::Impl {
       if(phase!=Phase::Electric)throw std::logic_error("Moving-window electric phase mismatch");
       if(electricPreview){previewElectric(f);return;}
 #ifdef APRL_HAS_GPU
-      if (residentPreview) {
+      if (residentPreview || hasResidentElectricBoundary(f)) {
         if (!hasResidentElectricBoundary(f))
           throw std::logic_error("Electric field or CPML memory changed ownership before the device commit");
         fillTangentialInlet(f);

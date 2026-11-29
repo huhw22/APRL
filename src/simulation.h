@@ -126,9 +126,10 @@ namespace aprl
     void finalizeTrajectoryOutput(bool completed);
 
     void redistributeParticles();
+    void recordStaggeredRankTransfer(const RelativisticParticleSI& particle);
     void pushDepositAndMigrate();
     void solveConservativeSourceStep(std::uint64_t preparedVacuumCurl);
-    void commitConservativeElectric();
+    void commitConservativeElectric(std::uint64_t preparedVacuumCurl);
     bool maybeBalanceParticles();
     bool conservativeLongitudinalHandoff(const ParticleBoundaryHit&,
         const FieldVector<Double>& fullEnd) const;
@@ -194,6 +195,7 @@ namespace aprl
     Double nextTrajectorySampleTime_;
     unsigned int trajectorySamplesSinceFlush_;
     unsigned int particleSubsteps_;
+    unsigned int undulatorFringeSubsteps_;
     long double energyLedgerPreviousPower_[6];
     long double energyLedgerOutwardEnergy_[6];
     long double energyLedgerPrescribedWork_;
@@ -231,6 +233,7 @@ namespace aprl
     unsigned long long ballisticBoundaryEntries_;
     unsigned long long frozenPlaneActivations_;
     unsigned long long crossRankActivationPushes_;
+    unsigned long long staggeredRankTransfers_[2];
     std::vector<BoundaryInjectionWorkSample> boundaryInjectionWorkSamples_;
     unsigned long long cpmlEntryCount_[6];
     Double cpmlEntryCharge_[6];

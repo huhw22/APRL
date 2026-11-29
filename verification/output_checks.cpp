@@ -1,12 +1,15 @@
 #include "energy_ledger.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -481,6 +484,8 @@ namespace
       {
         const ParticlePlaneRecord& a = left[record];
         const ParticlePlaneRecord& b = right[record];
+        require(finiteParticle(a) && finiteParticle(b),
+          "MPI comparison contains a non-finite particle crossing");
         require(a.sourceId == b.sourceId && a.particleId == b.particleId &&
           a.direction == b.direction, "MPI runs changed particle identity/order");
         maximumTimeDifference = std::max(maximumTimeDifference,
@@ -509,6 +514,193 @@ namespace
       "MPI runs disagree on proper velocity");
     std::cout << "mpi consistency: " << left.size()
               << " crossing records agree\n";
+    return EXIT_SUCCESS;
+  }
+
+  struct FieldPlaneRecord
+  {
+    double electric[3];
+    double magnetic[3];
+  };
+
+  struct FieldPlaneSamples
+  {
+    std::vector<hsize_t> shape;
+    std::vector<double> times;
+    std::vector<FieldPlaneRecord> records;
+  };
+
+  FieldPlaneSamples readFieldSamples(const std::string& filename)
+  {
+    hid_t file = H5Fopen(filename.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    requireHandle(file, "Cannot open " + filename);
+    hid_t group = H5Gopen2(file, "/field_plane", H5P_DEFAULT);
+    requireHandle(group, "Cannot open the comparison field plane");
+    require(readByteScalar(group, "complete") == 1,
+      "Comparison field plane is incomplete: " + filename);
+    const auto count = readUnsignedScalar(group, "committed_samples");
+    hid_t time = H5Dopen2(group, "time_s", H5P_DEFAULT);
+    hid_t fields = H5Dopen2(group, "fields", H5P_DEFAULT);
+    requireHandle(time, "Cannot open comparison field times");
+    requireHandle(fields, "Cannot open comparison field samples");
+    FieldPlaneSamples samples;
+    samples.shape = dimensions(fields);
+    require(count >= 2 && dimensions(time) == std::vector<hsize_t>{count}
+      && samples.shape.size() == 3 && samples.shape[0] == count,
+      "Comparison field extents differ from the commit marker");
+    samples.times.resize(count);
+    samples.records.resize(count * samples.shape[1] * samples.shape[2]);
+    requireStatus(H5Dread(time, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL,
+      H5P_DEFAULT, samples.times.data()), "Cannot read field times");
+    const hsize_t three = 3;
+    hid_t vectorType = H5Tarray_create2(H5T_NATIVE_DOUBLE, 1, &three);
+    requireHandle(vectorType, "Cannot create field vector HDF5 type");
+    hid_t recordType = H5Tcreate(H5T_COMPOUND, sizeof(FieldPlaneRecord));
+    requireHandle(recordType, "Cannot create field record HDF5 type");
+    requireStatus(H5Tinsert(recordType, "electric_V_per_m",
+      HOFFSET(FieldPlaneRecord, electric), vectorType), "Cannot map E");
+    requireStatus(H5Tinsert(recordType, "magnetic_T",
+      HOFFSET(FieldPlaneRecord, magnetic), vectorType), "Cannot map B");
+    requireStatus(H5Dread(fields, recordType, H5S_ALL, H5S_ALL,
+      H5P_DEFAULT, samples.records.data()), "Cannot read E/B samples");
+    H5Tclose(recordType);
+    H5Tclose(vectorType);
+    H5Dclose(fields);
+    H5Dclose(time);
+    H5Gclose(group);
+    H5Fclose(file);
+    return samples;
+  }
+
+  int compareFieldPlanes(const std::string& leftFilename,
+                         const std::string& rightFilename)
+  {
+    const auto left = readFieldSamples(leftFilename);
+    const auto right = readFieldSamples(rightFilename);
+    require(left.shape == right.shape, "MPI runs have different field extents");
+    for (std::size_t index = 0; index < left.times.size(); ++index)
+      require(nearlyEqual(left.times[index], right.times[index], 1.0e-25, 1.0e-13),
+        "MPI runs disagree on field sampling times");
+
+    double maxE = 0.0, maxB = 0.0, diffE = 0.0, diffB = 0.0;
+    for (std::size_t index = 0; index < left.records.size(); ++index)
+      for (unsigned int component = 0; component < 3; ++component)
+        {
+          const auto& a = left.records[index];
+          const auto& b = right.records[index];
+          const double eA = a.electric[component], eB = b.electric[component];
+          const double bA = a.magnetic[component], bB = b.magnetic[component];
+          require(std::isfinite(eA) && std::isfinite(eB) &&
+            std::isfinite(bA) && std::isfinite(bB),
+            "MPI comparison contains a non-finite field sample");
+          maxE = std::max(maxE, std::max(std::abs(eA), std::abs(eB)));
+          maxB = std::max(maxB, std::max(std::abs(bA), std::abs(bB)));
+          diffE = std::max(diffE, std::abs(eA - eB));
+          diffB = std::max(diffB, std::abs(bA - bB));
+        }
+    require(maxE > 0.0 && maxB > 0.0, "Comparison needs nonzero self-consistent fields");
+    std::cout << "mpi field differences: samples=" << left.times.size()
+              << ", normalized_E=" << diffE / maxE
+              << ", normalized_B=" << diffB / maxB << '\n';
+    require(diffE <= 1.0e-9 * maxE && diffB <= 1.0e-9 * maxB,
+      "MPI runs disagree on signed E/B samples");
+    return EXIT_SUCCESS;
+  }
+
+  struct PlanarWorkStep
+  {
+    unsigned iterations = 0;
+    std::size_t committed = 0;
+    std::size_t audited = 0;
+    std::array<long double, 7> work{};
+  };
+
+  std::vector<PlanarWorkStep> readPlanarWork(const std::string& directory,
+                                            unsigned ranks)
+  {
+    std::vector<PlanarWorkStep> total;
+    bool downstreamWork = false;
+    for (unsigned rank = 0; rank < ranks; ++rank)
+      {
+        std::ostringstream suffix;
+        suffix << std::setfill('0') << std::setw(5) << rank;
+        const std::string stem = directory + "/source-coupling-rank-" + suffix.str();
+        std::ifstream complete(stem + ".complete");
+        unsigned status = 0;
+        std::size_t steps = 0;
+        require(bool(complete >> status >> steps) && status == 1 && steps > 0,
+          "Missing source ledger completion for rank " + suffix.str());
+        if (rank == 0) total.resize(steps);
+        require(steps == total.size(), "MPI work ledgers differ in length");
+        std::ifstream source(stem + ".csv");
+        std::ifstream audit(directory + "/planar-work-rank-" + suffix.str() + ".csv");
+        std::string sourceLine, auditLine;
+        require(bool(std::getline(source, sourceLine)) && bool(std::getline(audit, auditLine)),
+          "Missing source or planar work header");
+        for (std::size_t n = 0; n < steps; ++n)
+          {
+            require(bool(std::getline(source, sourceLine)) && bool(std::getline(audit, auditLine)),
+              "Incomplete source or planar work rows");
+            std::replace(sourceLine.begin(), sourceLine.end(), ',', ' ');
+            std::replace(auditLine.begin(), auditLine.end(), ',', ' ');
+            std::istringstream sourceRow(sourceLine), auditRow(auditLine);
+            std::size_t sourceStep = 0, auditStep = 0, tried = 0, committed = 0, audited = 0;
+            unsigned iterations = 0;
+            long double force = 0., workResidual = 0.;
+            require(bool(sourceRow >> sourceStep >> iterations >> force >> workResidual >> tried >> committed)
+              && sourceStep == n + 1 && (iterations == 1 || iterations == 2)
+              && std::isfinite(force) && std::isfinite(workResidual)
+              && tried >= committed && (committed == 0 || iterations == 2),
+              "Invalid midpoint source iteration record");
+            require(bool(auditRow >> auditStep >> audited) && auditStep == sourceStep && audited <= committed,
+              "Invalid midpoint planar work record");
+            auto& row = total[n];
+            if (rank == 0) row.iterations = iterations;
+            require(row.iterations == iterations, "MPI ranks took different midpoint iteration counts");
+            row.committed += committed;
+            row.audited += audited;
+            for (auto& value : row.work)
+              {
+                long double local = 0.;
+                require(bool(auditRow >> local) && std::isfinite(local), "Invalid planar work value");
+                value += local;
+              }
+            downstreamWork |= rank >= 2 && audited > 0;
+          }
+        require(!std::getline(source, sourceLine) && !std::getline(audit, auditLine),
+          "Extra rows after midpoint completion");
+      }
+    require(ranks < 4 || downstreamWork, "MPI fixture missed downstream slab work after release");
+    return total;
+  }
+
+  int comparePlanarWork(const std::string& oneRank, const std::string& manyRanks,
+                        unsigned ranks)
+  {
+    const auto left = readPlanarWork(oneRank, 1);
+    const auto right = readPlanarWork(manyRanks, ranks);
+    require(left.size() == right.size(), "Parallel midpoint run changed the field-step count");
+    std::size_t audited = 0;
+    long double scale = 0.;
+    std::array<long double, 7> difference{};
+    for (std::size_t n = 0; n < left.size(); ++n)
+      {
+        const auto& a = left[n];
+        const auto& b = right[n];
+        require(a.iterations == b.iterations && a.committed == b.committed && a.audited == b.audited,
+          "MPI run changed midpoint iterations, accepted or audited particle counts at step " +
+          std::to_string(n + 1));
+        audited += a.audited;
+        // Normalize all work differences by accumulated absolute committed grid work.
+        scale += a.work[5];
+        for (std::size_t i = 0; i < difference.size(); ++i)
+          difference[i] += std::abs(a.work[i] - b.work[i]);
+      }
+    require(audited > 0 && scale > 0., "The fixture did not audit nonzero planar work");
+    const long double normalized = *std::max_element(difference.begin(), difference.end()) / scale;
+    std::cout << "midpoint MPI work: steps=" << left.size() << ", audited_orbits=" << audited
+              << ", max_normalized_work_difference=" << normalized << '\n';
+    require(normalized <= 1.0e-7L, "MPI run disagrees on accepted planar work");
     return EXIT_SUCCESS;
   }
 
@@ -796,7 +988,7 @@ int main(int argc, char** argv)
   try
     {
       require(argc >= 2,
-        "usage: aprl_output_checks <detector|compare-particles|ledger|postprocess|field-routes> ...");
+        "usage: aprl_output_checks <detector|compare-particles|compare-planar-work|ledger|postprocess|field-routes> ...");
       const std::string command(argv[1]);
       if (command == "detector")
         {
@@ -820,6 +1012,16 @@ int main(int argc, char** argv)
             "compare-particles needs LEFT_H5 RIGHT_H5 EXPECTED_RECORDS");
           return compareParticles(argv[2], argv[3],
             static_cast<std::size_t>(std::stoull(argv[4])));
+        }
+      if (command == "compare-field-planes")
+        {
+          require(argc == 4, "compare-field-planes needs LEFT_H5 RIGHT_H5");
+          return compareFieldPlanes(argv[2], argv[3]);
+        }
+      if (command == "compare-planar-work")
+        {
+          require(argc == 5, "compare-planar-work needs ONE_RANK_DIRECTORY MPI_DIRECTORY MPI_RANKS");
+          return comparePlanarWork(argv[2], argv[3], std::stoul(argv[4]));
         }
       if (command == "ledger")
         {

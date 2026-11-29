@@ -1,0 +1,66 @@
+# Small moving-window beam with release near the first four-rank slab edge.
+units: {length: micrometer, time: femtosecond}
+runtime: {mode: throughput, resource_monitor: {enabled: false}}
+output: {overwrite: false, manifest: run-manifest.yaml}
+mesh:
+  source_time_integrator: @SOURCE_TIME_INTEGRATOR@
+  undulator_particle_pusher: forward-analytic
+  undulator_fringe_max_substep_s: 4.0e-16
+  field_solver: cowan-z
+  longitudinal_shape: linear-binomial3
+  self_field_feedback: true
+  cells: [24, 24, 256]
+  cell_size: [5, 5, 1]
+  center: [0, 0, 0]
+  duration: 140
+  boost_gamma: 2
+  particle_steps_per_undulator_period: 8
+  moving_window:
+    enabled: true
+    cells: 96
+    lower_guard_cells: 23
+    upper_guard_cells: 16
+    block_layers: 16
+    reference_directory: reference
+    reference_surface_current: true
+    inlet_charge_match: true
+boundary:
+  type: cpml
+  cells: [4, 4, 0]
+  polynomial_order: 3
+  target_reflection: 1.0e-8
+  kappa_max: 8
+  alpha_fraction: 0
+initial_self_field:
+  enabled: true
+  model: cowan-relativistic-poisson
+  maximum_mean_transverse_beta: 0.01
+beam:
+  reference:
+    input_plane_z: 0
+    initial_center_z: 10
+    frozen_lab_plane_injection: true
+    hold_transverse_until_activation: true
+    activation_plane_z: 0
+  input:
+    type: hdf5
+    file: "@PARTICLE_FILE@"
+    electrons: 104
+    position_offset: [0, 0, 0]
+sources:
+  incident_waves: []
+  magnetic_elements:
+    - {type: planar-undulator, entrance_z: 24, period: 5, periods: 2,
+       strength_parameter: 0.5, polarization_angle_rad: 0,
+       gaussian_fringe: true, fringe_relative_cutoff: 1.0e-9}
+detectors:
+  enabled: true
+  directory: detectors
+  field_planes:
+    - {name: field, z: 44, rhythm: 1, buffer_samples: 4, compression: 0}
+  particle_planes:
+    - {name: activation, z: 0, buffer_records: 64, compression: 0}
+    - {name: downstream, z: 44, buffer_records: 64, compression: 0}
+stop: {mode: reference-center-z, z: 60}
+trajectory: {enabled: false}
+energy_ledger: {enabled: false}

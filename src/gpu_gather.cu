@@ -5,6 +5,7 @@
 #include "conservative_particle_step.h"
 #include "binomial_xz_segment.h"
 #include "eb_field.h"
+#include "forward_planar_orbit.h"
 
 #include <algorithm>
 #include <new>
@@ -26,7 +27,7 @@ struct GatherGrid {
     __device__ const double* row(int x,int y,int z) const {
       return values+((std::size_t(z-first[2])*height+(y-first[1]))*width+(x-first[0]));
     }
-  } magnetic[3];
+  } magnetic[3],previousMagnetic[3];
 
   APRL_SHAPE_HOST_DEVICE std::size_t index(int axis, int i, int j, int k) const {
     return axis*volume +
@@ -102,8 +103,13 @@ __global__ void gatherParticles(GatherGrid grid, const GatherChord* chords,
       for (int k=0;k<4;++k) for (int j=0;j<2;++j) {
         double row=0.;
         const auto* values=grid.magnetic[a].row(cell[0]-1,cell[1]+j,cell[2]-1+k);
-        for (int i=0;i<4;++i)
-          row+=wx[i]*values[i];
+        const auto& previous=grid.previousMagnetic[a];
+        if (previous.values) {
+          const auto* old=previous.row(cell[0]-1,cell[1]+j,cell[2]-1+k);
+          for (int i=0;i<4;++i) row+=wx[i]*(.5*(old[i]+values[i]));
+        } else {
+          for (int i=0;i<4;++i) row+=wx[i]*values[i];
+        }
         value.magnetic[a]+=wz[k]*wy[j]*row;
       }
     }
@@ -114,7 +120,8 @@ __global__ void gatherParticles(GatherGrid grid, const GatherChord* chords,
 __global__ void advanceOrbits(const GatherChord* chords,const GatherFields* fields,
                               const TrialSeed* seeds,std::size_t seedCount,TrialState* output,
                               std::size_t count,unsigned steps,double time,double h,double lightSpeed,
-                              conservative_orbit::TrialDipole dipole) {
+                              conservative_orbit::TrialDipole dipole,
+                              prescribed_orbit::BoostedPlanarUndulator planar) {
   for (std::size_t i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;
        i+=std::size_t(gridDim.x)*blockDim.x) {
     const auto slot=chords[i].slot;
@@ -130,7 +137,14 @@ __global__ void advanceOrbits(const GatherChord* chords,const GatherFields* fiel
       auto& out=output[i*steps+n];
       const double before[3]={u[0],u[1],u[2]};
       const double g0=conservative_orbit::gamma(before);
-      if (dipole.active) {
+      if (planar.enabled()) {
+        double extE[3],extB[3];
+        planar.samplePredictedMidpoint(x,before,g0,time+(n+.5)*h,h,lightSpeed,extE,extB);
+        for (int d=0;d<3;++d) {
+          e[d]=fields[i].electric[d]+extE[d];
+          b[d]=fields[i].magnetic[d]+extB[d];
+        }
+      } else if (dipole.active) {
         const bool inside=dipole.inField(x[2],u[2],g0,h,lightSpeed,time+(n+.5)*h);
         for (int d=0;d<3;++d) {
           e[d]=fields[i].electric[d]+(inside ? dipole.e[d] : 0.);
@@ -149,6 +163,249 @@ __global__ void advanceOrbits(const GatherChord* chords,const GatherFields* fiel
         out.x[d]=x[d]; out.u[d]=u[d];
       }
     }
+  }
+}
+
+__global__ void packOrbitEndpoints(ResidentOrbits orbits,TrialState* packed) {
+  for (std::size_t row=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;row<orbits.count;
+       row+=std::size_t(gridDim.x)*blockDim.x)
+    packed[row]=orbits.states[(row+1)*orbits.steps-1];
+}
+
+__device__ double deltaGamma(const double* start,const double* end) {
+  double squareDifference=0.;
+  for (unsigned d=0;d<3;++d)
+    squareDifference+=(end[d]-start[d])*(end[d]+start[d]);
+  return squareDifference/
+      (conservative_orbit::gamma(start)+conservative_orbit::gamma(end));
+}
+
+__device__ bool finiteVector(const double* v) {
+  return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+}
+
+__device__ bool workMatchedForwardPlanar(const TrialSeed& seed,const GatherFields& field,
+    const prescribed_orbit::BoostedPlanarUndulator& planar,double time,double dt,double c,
+    TrialState& state,double& externalChange) {
+  const auto& e=field.electric;
+  const auto& b=field.magnetic;
+  const double restEnergy=seed.mass*c*c;
+  if (!(restEnergy>0. && std::isfinite(restEnergy) && std::isfinite(seed.charge)
+        && finiteVector(seed.x) && finiteVector(seed.u) && finiteVector(e) && finiteVector(b))) return false;
+  TrialState trial;
+  bool gridForce=false;
+  for (unsigned d=0;d<3;++d) {
+    trial.x[d]=seed.x[d];
+    trial.u[d]=seed.u[d];
+    gridForce|=e[d]!=0. || b[d]!=0.;
+  }
+  const double initialGamma=conservative_orbit::gamma(seed.u);
+  if (gridForce && conservative_orbit::momentum(
+        trial.u,e,b,seed.charge,seed.mass,.5*dt,initialGamma,c)<0) return false;
+  if (!finiteVector(trial.u)) return false;
+  const double beforeMap[3]={trial.u[0],trial.u[1],trial.u[2]};
+  if (!forward_planar_orbit::advance(planar,trial.x,trial.u,time,dt,seed.charge,seed.mass,c)
+      || !finiteVector(trial.x) || !finiteVector(trial.u)) return false;
+  const double mapChange=deltaGamma(beforeMap,trial.u);
+  if (!std::isfinite(mapChange)) return false;
+  if (!gridForce) {
+    state=trial;
+    externalChange=mapChange;
+    return true;
+  }
+  if (conservative_orbit::momentum(
+        trial.u,e,b,seed.charge,seed.mass,.5*dt,conservative_orbit::gamma(trial.u),c)<0) return false;
+  if (!finiteVector(trial.u)) return false;
+
+  double gridWork=0.;
+  for (unsigned d=0;d<3;++d)
+    gridWork+=(seed.charge*e[d])*(trial.x[d]-seed.x[d]);
+  const double required=gridWork/restEnergy+mapChange;
+  const double rawGamma=conservative_orbit::gamma(trial.u);
+  const double correction=required-deltaGamma(seed.u,trial.u);
+  const double tolerance=8.*DBL_EPSILON*fmax(rawGamma,initialGamma);
+  if (!(std::isfinite(correction) && std::isfinite(tolerance))) return false;
+  if (fabs(correction)>tolerance) {
+    const double momentum2=conservative_orbit::dot(trial.u,trial.u);
+    const double kinetic=momentum2/(1.+rawGamma);
+    const double targetKinetic=kinetic+correction;
+    if (!(momentum2>0. && targetKinetic>=0. && std::isfinite(targetKinetic))) return false;
+    const double momentum=sqrt(momentum2);
+    const double targetMomentum=sqrt(targetKinetic*(2.+targetKinetic));
+    const double impulse=fabs(seed.charge)*dt*sqrt(conservative_orbit::dot(e,e))/(seed.mass*c);
+    const double adjustment=fabs(correction)*(2.+targetKinetic+kinetic)/(targetMomentum+momentum);
+    if (!(std::isfinite(impulse) && std::isfinite(targetMomentum) && adjustment<=impulse)) return false;
+    const double scale=targetMomentum/momentum;
+    for (auto& component : trial.u) component*=scale;
+    if (!finiteVector(trial.u) || !(fabs(deltaGamma(seed.u,trial.u)-required)<=tolerance)) return false;
+  }
+  state=trial;
+  externalChange=mapChange;
+  return true;
+}
+
+__global__ void advanceForwardPlanarMidpointOrbits(const GatherChord* chords,const GatherFields* fields,
+    const TrialSeed* seeds,std::size_t seedCount,TrialState* output,double* externalChange,
+    std::size_t count,double time,double dt,double lightSpeed,
+    prescribed_orbit::BoostedPlanarUndulator planar) {
+  for (std::size_t row=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;row<count;
+       row+=std::size_t(gridDim.x)*blockDim.x) {
+    const auto slot=chords[row].slot;
+    if (slot>=seedCount || !workMatchedForwardPlanar(seeds[slot],fields[row],planar,time,dt,lightSpeed,
+                                                   output[row],externalChange[row])) {
+      output[row]=TrialState{};
+      output[row].x[0]=NAN;
+      externalChange[row]=0.;
+    }
+  }
+}
+
+__device__ void borisKick(double (&u)[3],const double (&e)[3],const double (&magnetic)[3],
+                          double charge,double mass,double dt,double lightSpeed) {
+  const double electricKick=charge*dt/(2.*mass*lightSpeed);
+  double minus[3],rotation[3],prime[3],s[3];
+  for (unsigned d=0;d<3;++d) minus[d]=u[d]+electricKick*e[d];
+  const double rotationScale=charge*dt/(2.*mass*conservative_orbit::gamma(minus));
+  for (unsigned d=0;d<3;++d) rotation[d]=rotationScale*magnetic[d];
+  const double sScale=2./(1.+conservative_orbit::dot(rotation,rotation));
+  for (unsigned d=0;d<3;++d) {
+    const auto i=(d+1)%3,j=(d+2)%3;
+    prime[d]=rotation[j]*minus[i]-rotation[i]*minus[j];
+    prime[d]+=minus[d];
+    s[d]=rotation[d]*sScale;
+  }
+  for (unsigned d=0;d<3;++d) {
+    const auto i=(d+1)%3,j=(d+2)%3;
+    u[d]=prime[i]*s[j]-prime[j]*s[i];
+    u[d]+=minus[d];
+    u[d]+=electricKick*e[d];
+  }
+}
+
+__global__ void advanceLeapfrogOrbits(const GatherChord* chords,const GatherFields* fields,
+                                     const TrialSeed* seeds,std::size_t seedCount,TrialState* output,
+                                     std::size_t count,double dt,double lightSpeed) {
+  for (std::size_t row=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;row<count;
+       row+=std::size_t(gridDim.x)*blockDim.x) {
+    auto& end=output[row];
+    const auto slot=chords[row].slot;
+    if (slot>=seedCount || !(seeds[slot].mass>0.)) {
+      end.x[0]=NAN;
+      continue;
+    }
+    const auto& seed=seeds[slot];
+    double u[3],e[3],b[3];
+    for (unsigned d=0;d<3;++d) {
+      u[d]=seed.u[d];
+      e[d]=fields[row].electric[d]+seed.externalE[d];
+      b[d]=fields[row].magnetic[d]+seed.externalB[d];
+    }
+    if (seed.fresh) borisKick(u,e,b,-seed.charge,seed.mass,.5*dt,lightSpeed);
+    borisKick(u,e,b,seed.charge,seed.mass,dt,lightSpeed);
+    const double distance=lightSpeed*dt/conservative_orbit::gamma(u);
+    bool finite=true;
+    for (unsigned d=0;d<3;++d) {
+      end.u[d]=u[d];
+      end.x[d]=seed.x[d]+distance*u[d];
+      finite=finite && isfinite(end.x[d]) && isfinite(end.u[d]);
+    }
+    if (!finite) end.x[0]=NAN;
+  }
+}
+
+__device__ void drift(double (&x)[3],const double (&u)[3],double dt,double lightSpeed) {
+  const double distance=lightSpeed*dt/conservative_orbit::gamma(u);
+  for (unsigned d=0;d<3;++d) x[d]+=distance*u[d];
+}
+
+__device__ void advanceExternalBoris(double (&x)[3],double (&u)[3],const TrialSeed& seed,
+    double time,double h,unsigned steps,double lightSpeed,
+    const prescribed_orbit::BoostedPlanarUndulator& undulator) {
+  for (unsigned j=0;j<steps;++j) {
+    drift(x,u,.5*h,lightSpeed);
+    double electric[3],magnetic[3];
+    undulator.sampleBox(x,time+(j+.5)*h,electric,magnetic);
+    borisKick(u,electric,magnetic,seed.charge,seed.mass,h,lightSpeed);
+    drift(x,u,.5*h,lightSpeed);
+  }
+}
+
+__device__ void storeSplitEndpoint(TrialState& end,const double (&x)[3],const double (&u)[3]) {
+  bool finite=true;
+  for (unsigned d=0;d<3;++d) {
+    end.x[d]=x[d];
+    end.u[d]=u[d];
+    finite=finite && isfinite(end.x[d]) && isfinite(end.u[d]);
+  }
+  if (!finite) end.x[0]=NAN;
+}
+
+template<bool Hybrid,bool Queue>
+__global__ void advanceSplitLeapfrogOrbits(
+    const GatherChord* chords,const GatherFields* fields,const TrialSeed* seeds,
+    std::size_t seedCount,TrialState* output,std::size_t count,double time,double dt,
+    unsigned steps,double lightSpeed,prescribed_orbit::BoostedPlanarUndulator undulator,
+    unsigned fringeSteps,unsigned* rejected) {
+  const double h=dt/steps;
+  for (std::size_t row=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;row<count;
+       row+=std::size_t(gridDim.x)*blockDim.x) {
+    auto& end=output[row];
+    const auto slot=chords[row].slot;
+    if (slot>=seedCount || !(seeds[slot].mass>0.)) {
+      end.x[0]=NAN;
+      continue;
+    }
+    const auto& seed=seeds[slot];
+    const auto& grid=fields[row];
+    double x[3],u[3];
+    for (unsigned d=0;d<3;++d) {
+      x[d]=seed.x[d];
+      u[d]=seed.u[d];
+    }
+    if (seed.previousSelfHalf>0.)
+      borisKick(u,grid.electric,grid.magnetic,seed.charge,seed.mass,seed.previousSelfHalf,lightSpeed);
+    borisKick(u,grid.electric,grid.magnetic,seed.charge,seed.mass,.5*dt,lightSpeed);
+    if (!Hybrid || !forward_planar_orbit::advance(undulator,x,u,time,dt,
+                                                  seed.charge,seed.mass,lightSpeed)) {
+      const bool fringe=Hybrid &&
+          forward_planar_orbit::touchesFringe(undulator,x[2],time,dt,lightSpeed);
+      if (Queue) {
+        // Stage the state after the self kicks in the original endpoint row.
+        // Two counters share one index array, filling from opposite ends.
+        end={{x[0],x[1],x[2]},{u[0],u[1],u[2]}};
+        const unsigned offset=atomicAdd(rejected+(fringe ? 1 : 0),1u);
+        auto* rows=rejected+2;
+        rows[fringe ? count-1-offset : offset]=static_cast<unsigned>(row);
+        continue;
+      } else {
+        advanceExternalBoris(x,u,seed,time,fringe ? dt/fringeSteps : h,
+                             fringe ? fringeSteps : steps,lightSpeed,undulator);
+      }
+    }
+    storeSplitEndpoint(end,x,u);
+  }
+}
+
+__global__ void advanceSplitLeapfrogRejected(
+    const GatherChord* chords,const TrialSeed* seeds,TrialState* output,
+    std::size_t count,double time,double dt,unsigned steps,unsigned fringeSteps,double lightSpeed,
+    prescribed_orbit::BoostedPlanarUndulator undulator,const unsigned* rejected) {
+  const std::size_t ordinaryRows=rejected[0],fringeRows=rejected[1];
+  const std::size_t ordinaryBlocks=(ordinaryRows+blockDim.x-1)/blockDim.x;
+  const std::size_t fringeBlocks=(fringeRows+blockDim.x-1)/blockDim.x;
+  const auto* rows=rejected+2;
+  for (std::size_t block=blockIdx.x;block<ordinaryBlocks+fringeBlocks;block+=gridDim.x) {
+    // Keep the two numerical substep counts in different thread blocks.
+    const bool fringe=block>=ordinaryBlocks;
+    const std::size_t localBlock=fringe ? block-ordinaryBlocks : block;
+    const std::size_t i=localBlock*blockDim.x+threadIdx.x;
+    if (i>=(fringe ? fringeRows : ordinaryRows)) continue;
+    const auto row=rows[fringe ? count-1-i : i];
+    const auto& seed=seeds[chords[row].slot];
+    auto state=output[row];
+    const unsigned substeps=fringe ? fringeSteps : steps;
+    advanceExternalBoris(state.x,state.u,seed,time,dt/substeps,substeps,lightSpeed,undulator);
+    storeSplitEndpoint(output[row],state.x,state.u);
   }
 }
 
@@ -382,10 +639,14 @@ struct TrialOrbits::Storage {
   Buffer<double> reduced;
   Buffer<TrialSeed> seeds;
   Buffer<TrialState> output;
+  Buffer<double> planarExternalChange;
+  Buffer<unsigned> splitRejected;
+  Buffer<TrialState> endpoints;
   Buffer<TrialBounds> bounds;
   Buffer<BoundaryOrbit> boundaryRows;
   Buffer<unsigned> boundaryCursor;
   std::vector<TrialState> hostTile;
+  std::vector<double> hostPlanarExternalChange;
   std::size_t seedCount=0, gathered=0;
   ResidentOrbits resident{};
 };
@@ -418,6 +679,14 @@ bool TrialOrbits::advance(double time,double dt,unsigned steps,double lightSpeed
                           const conservative_orbit::TrialDipole& dipole,
                           const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume,
                           bool keepOnDevice) {
+  return advancePrescribed(time,dt,steps,lightSpeed,count,dipole,{},consume,keepOnDevice);
+}
+
+bool TrialOrbits::advancePrescribed(double time,double dt,unsigned steps,double lightSpeed,std::size_t count,
+                           const conservative_orbit::TrialDipole& dipole,
+                           const prescribed_orbit::BoostedPlanarUndulator& planar,
+                           const std::function<void(std::size_t,std::size_t,const TrialState*)>& consume,
+                           bool keepOnDevice) {
   auto& s=*storage_;
   s.resident={};
   if (!steps || !count || count!=s.gathered || !s.seedCount) return false;
@@ -427,28 +696,122 @@ bool TrialOrbits::advance(double time,double dt,unsigned steps,double lightSpeed
   constexpr std::size_t tileStates=(16*1024*1024)/sizeof(TrialState);
   if (count>std::numeric_limits<std::size_t>::max()/steps) return false;
   const std::size_t total=count*steps;
-  std::size_t capacity=std::min(total,std::max<std::size_t>(tileStates,steps));
+  const auto tileLimit=std::max<std::size_t>(tileStates,steps);
+  // The old replay is tuned for a single kick. The planar midpoint path
+  // retains every candidate substep when the array budget permits, even
+  // when its physical exceptions have to be read back in capped tiles.
+  std::size_t capacity=planar.enabled() ? total : std::min(total,tileLimit);
   if (capacity>s.output.capacity()) {
     const auto freeStates=availableDeviceBytes()/sizeof(TrialState);
     capacity=s.output.capacity()+std::min(capacity-s.output.capacity(),freeStates);
   }
-  const std::size_t tile=capacity/steps;
+  const bool retained=capacity>=total;
+  const std::size_t tile=(keepOnDevice ? capacity : std::min(capacity,tileLimit))/steps;
   if (!tile || (keepOnDevice && tile<count)) return false;
-  if (!reserveOptional(s.output,tile*steps)) return false;
+  if (!reserveOptional(s.output,retained ? total : tile*steps)) return false;
   if (!keepOnDevice) s.hostTile.resize(tile*steps);
   for (std::size_t first=0;first<count;first+=tile) {
     const std::size_t n=std::min(tile,count-first);
+    auto* output=s.output.data()+(retained ? first*steps : 0);
     const unsigned blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(n-1)/128));
     advanceOrbits<<<blocks,128>>>(s.gather.chords.data()+first,s.gather.current().data()+first,
-        s.seeds.data(),s.seedCount,s.output.data(),n,steps,time,dt/steps,lightSpeed,dipole);
+        s.seeds.data(),s.seedCount,output,n,steps,time,dt/steps,lightSpeed,dipole,planar);
     checkLaunch("conservative trial particle orbits");
     if (!keepOnDevice) {
-      s.output.download(s.hostTile.data(),n*steps);
+      check(toHost(s.hostTile.data(),output,n*steps*sizeof(TrialState)),"read trial orbit tile");
       consume(first,n,s.hostTile.data());
     }
   }
   // A tiled output reuses the same allocation and cannot back later deposits.
-  if (tile>=count) s.resident={s.seeds.data(),s.output.data(),s.gather.chords.data(),count,steps};
+  if (retained) s.resident={s.seeds.data(),s.output.data(),s.gather.chords.data(),count,steps};
+  return true;
+}
+
+bool TrialOrbits::advanceForwardPlanarMidpoint(double time,double dt,double lightSpeed,
+    std::size_t count,const prescribed_orbit::BoostedPlanarUndulator& planar,
+    const std::function<void(std::size_t,std::size_t,const TrialState*,const double*)>& consume) {
+  auto& s=*storage_;
+  s.resident={};
+  if (!(dt>0. && std::isfinite(dt) && std::isfinite(time) && planar.enabled()) ||
+      !count || count!=s.gathered || !s.seedCount || !consume) return false;
+  constexpr auto bytesPerRow=sizeof(TrialState)+sizeof(double);
+  constexpr std::size_t tileRows=(16*1024*1024)/bytesPerRow;
+  const auto reserved=std::min(s.output.capacity(),s.planarExternalChange.capacity());
+  const auto tile=std::min({count,tileRows,reserved+availableDeviceBytes()/bytesPerRow});
+  if (!tile || !reserveOptional(s.output,tile) || !reserveOptional(s.planarExternalChange,tile))
+    return false;
+  s.hostTile.resize(tile);
+  s.hostPlanarExternalChange.resize(tile);
+  for (std::size_t first=0;first<count;first+=tile) {
+    const auto rows=std::min(tile,count-first);
+    constexpr unsigned threads=128;
+    const auto blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(rows-1)/threads));
+    advanceForwardPlanarMidpointOrbits<<<blocks,threads>>>(s.gather.chords.data()+first,
+        s.gather.current().data()+first,s.seeds.data(),s.seedCount,s.output.data(),
+        s.planarExternalChange.data(),rows,time,dt,lightSpeed,planar);
+    checkLaunch("work-matched forward planar midpoint orbits");
+    s.output.download(s.hostTile.data(),rows);
+    s.planarExternalChange.download(s.hostPlanarExternalChange.data(),rows);
+    consume(first,rows,s.hostTile.data(),s.hostPlanarExternalChange.data());
+  }
+  return true;
+}
+
+bool TrialOrbits::advanceLeapfrog(double dt,double lightSpeed,std::size_t count) {
+  auto& s=*storage_;
+  s.resident={};
+  if (!(dt>0.) || !count || count!=s.gathered || !s.seedCount ||
+      !reserveOptional(s.output,count)) return false;
+  constexpr unsigned threads=128;
+  const auto blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(count-1)/threads));
+  advanceLeapfrogOrbits<<<blocks,threads>>>(s.gather.chords.data(),s.gather.current().data(),
+      s.seeds.data(),s.seedCount,s.output.data(),count,dt,lightSpeed);
+  checkLaunch("explicit leapfrog particle orbits");
+  s.resident={s.seeds.data(),s.output.data(),s.gather.chords.data(),count,1};
+  return true;
+}
+
+bool TrialOrbits::advanceSplitLeapfrog(double time,double dt,unsigned steps,double lightSpeed,
+                                       std::size_t count,
+                                       const prescribed_orbit::BoostedPlanarUndulator& undulator,
+                                       unsigned fringeSteps) {
+  auto& s=*storage_;
+  s.resident={};
+  if (!(dt>0.) || !steps || !count || count!=s.gathered || !s.seedCount ||
+      (fringeSteps && !undulator.enabled()) ||
+      !reserveOptional(s.output,count)) return false;
+  constexpr unsigned threads=128;
+  const auto blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(count-1)/threads));
+  const auto* chords=s.gather.chords.data();
+  const auto* fields=s.gather.current().data();
+  const auto* seeds=s.seeds.data();
+  auto* output=s.output.data();
+  if (!fringeSteps) {
+    advanceSplitLeapfrogOrbits<false,false><<<blocks,threads>>>(chords,fields,seeds,s.seedCount,
+        output,count,time,dt,steps,lightSpeed,undulator,0,nullptr);
+    checkLaunch("split leapfrog with prescribed undulator substeps");
+  } else if (count<=std::numeric_limits<unsigned>::max() &&
+             reserveOptional(s.splitRejected,count+2)) {
+    auto* rejected=s.splitRejected.data();
+#if defined(__HIPCC__)
+    check(hipMemsetAsync(rejected,0,2*sizeof(unsigned)), "clear split orbit rejection counts");
+#else
+    check(cudaMemsetAsync(rejected,0,2*sizeof(unsigned)), "clear split orbit rejection counts");
+#endif
+    advanceSplitLeapfrogOrbits<true,true><<<blocks,threads>>>(chords,fields,seeds,s.seedCount,
+        output,count,time,dt,steps,lightSpeed,undulator,fringeSteps,rejected);
+    checkLaunch("split leapfrog with forward undulator map");
+    // Bound the launch overhead with sparse or empty queues. The grid-stride
+    // loop consumes both full queues even when most of the map calls reject.
+    advanceSplitLeapfrogRejected<<<std::min(blocks,256u),threads>>>(chords,seeds,output,
+        count,time,dt,steps,fringeSteps,lightSpeed,undulator,rejected);
+    checkLaunch("split leapfrog numerical fallback orbits");
+  } else {
+    advanceSplitLeapfrogOrbits<true,false><<<blocks,threads>>>(chords,fields,seeds,s.seedCount,
+        output,count,time,dt,steps,lightSpeed,undulator,fringeSteps,nullptr);
+    checkLaunch("split leapfrog hybrid without optional rejection buffer");
+  }
+  s.resident={s.seeds.data(),s.output.data(),s.gather.chords.data(),count,1};
   return true;
 }
 
@@ -486,6 +849,35 @@ void TrialOrbits::downloadStates(std::vector<TrialState>& states) const {
   s.output.download(states.data(),states.size());
 }
 
+void TrialOrbits::downloadEndpoints(std::vector<TrialState>& states) {
+  auto& s=*storage_;
+  const auto count=s.resident.count;
+  const auto steps=s.resident.steps;
+  if (!count) throw std::logic_error("Missing resident trial for endpoint replay");
+  if (steps==1) {
+    downloadStates(states);
+    return;
+  }
+  states.resize(count);
+  const auto held=s.endpoints.capacity();
+  if ((count<=held || count-held<=availableDeviceBytes()/sizeof(TrialState)) &&
+      reserveOptional(s.endpoints,count)) {
+    constexpr unsigned threads=128;
+    const auto blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(count-1)/threads));
+    packOrbitEndpoints<<<blocks,threads>>>(s.resident,s.endpoints.data());
+    checkLaunch("pack accepted midpoint endpoints");
+    s.endpoints.download(states.data(),count);
+    return;
+  }
+  const auto tile=std::max<std::size_t>(1,65536/steps);
+  s.hostTile.resize(tile*steps);
+  for (std::size_t first=0;first<count;first+=tile) {
+    const auto n=std::min(tile,count-first);
+    downloadRows(first,n,s.hostTile.data());
+    for (std::size_t i=0;i<n;++i) states[first+i]=s.hostTile[(i+1)*steps-1];
+  }
+}
+
 void TrialOrbits::downloadRows(std::size_t first,std::size_t count,TrialState* result) const {
   const auto& s=*storage_;
   if (first>s.resident.count || count>s.resident.count-first) throw std::out_of_range("Invalid trial readback range");
@@ -517,10 +909,17 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   Workspace& storage=cache ? cache->storage_->gather : standalone;
   auto& target=reduction ? storage.other() : storage.current();
   const double* deviceB[3]={};
-  const bool residentB=residentCowanMagnetic(fields,deviceB);
+  const double* previousB[3]={};
+  MagneticHostBox previousBoxes[3]={};
+  bool centeredDeviceB=!oldElectric && residentCowanLeapfrogMagnetic(fields,previousB,previousBoxes);
+  if (centeredDeviceB)
+    for (const auto& support:previousBoxes) for (unsigned d=0;d<3;++d)
+      if (box.first[d]<0 || static_cast<std::size_t>(box.first[d])<support.first[d] ||
+          static_cast<std::size_t>(box.last[d])>=support.end[d]) centeredDeviceB=false;
+  const bool residentB=(oldElectric || centeredDeviceB) && residentCowanMagnetic(fields,deviceB);
   double* deviceE[3]={};
   const double* oldDeviceE[3]={};
-  const bool residentE=residentCowanElectric(fields,deviceE,oldDeviceE);
+  const bool residentE=(oldElectric || centeredDeviceB) && residentCowanElectric(fields,deviceE,oldDeviceE);
   const int firstPacked=residentE ? 3 : 0;
   const int endPacked=residentB ? 3 : 6;
   const int packedComponents=endPacked-firstPacked;
@@ -563,7 +962,7 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
         double* row=storage.hostFields.data()+grid.index(a-firstPacked,box.first[0],j,k);
         if (a<3) {
           const double* e=f.data()+offset;
-          const double* old=oldElectric[a].data()+offset;
+          const double* old=oldElectric ? oldElectric[a].data()+offset : e;
           for (std::size_t i=0;i<grid.width;++i) row[i]=e[i]+old[i];
         } else {
           std::copy_n(f.data()+offset,grid.width,row);
@@ -574,11 +973,20 @@ bool gatherBinomialXZ(const EBFieldGrid& fields, const YeeComponent* oldElectric
   grid.fields=storage.deviceFields.data();
   for (int a=0;a<3;++a) {
     auto& b=grid.magnetic[a];
-    if (residentE) grid.electric[a]={deviceE[a],oldDeviceE[a],native[a]->nx(),native[a]->ny()};
+    if (residentE) grid.electric[a]={oldElectric ? deviceE[a] : oldDeviceE[a],
+                                     oldDeviceE[a],native[a]->nx(),native[a]->ny()};
     b.values=residentB ? deviceB[a] : grid.fields+(a+3-firstPacked)*grid.volume;
     b.width=residentB ? native[a+3]->nx() : grid.width;
     b.height=residentB ? native[a+3]->ny() : grid.height;
     if (!residentB) std::copy_n(box.first,3,b.first);
+    if (centeredDeviceB) {
+      const auto& support=previousBoxes[a];
+      auto& old=grid.previousMagnetic[a];
+      old.values=previousB[a];
+      old.width=support.end[0]-support.first[0];
+      old.height=support.end[1]-support.first[1];
+      for (unsigned d=0;d<3;++d) old.first[d]=static_cast<int>(support.first[d]);
+    }
   }
   const unsigned int threads=128;
   const unsigned int blocks=static_cast<unsigned>(std::min<std::size_t>(65535,1+(count-1)/threads));

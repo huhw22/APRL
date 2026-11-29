@@ -1,4 +1,6 @@
 #include "eb_cpml.h"
+#include "eb_particles.h"
+#include "forward_planar_orbit.h"
 #include "gpu_reference.h"
 #include "finite_radiation_screen.h"
 #include "gpu_runtime.h"
@@ -7,6 +9,7 @@
 #include "gpu_deposit.h"
 #include "longitudinal_shape.h"
 #include "source_coupling_math.h"
+#include "work_matched_planar.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +19,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -541,6 +545,384 @@ void checkGather()
            <<"/"<<6*count<<" maximum absolute error="<<peak<<'\n';
 }
 
+void checkLeapfrog()
+{
+  using namespace source_coupling_math;
+  constexpr double h=2.e-6;
+  const EBGridGeometry g(16,15,14,h,h,h,h/SI::c,EBMaxwellSolver::CowanZ);
+  EBFieldGrid reference(g),device(g);
+  auto ref=fields(reference),gpuFields=fields(device);
+  for (unsigned a=0;a<6;++a) {
+    seed(*ref[a],.65*a,a<3 ? 4.e6 : 4.e6/SI::c);
+    *gpuFields[a]=*ref[a];
+  }
+  const YeeComponent oldB[]={reference.bx(),reference.by(),reference.bz()};
+  selectGpu(false);
+  reference.advanceMagnetic();
+  for (unsigned a=0;a<3;++a)
+    for (std::size_t i=0;i<ref[3+a]->size();++i)
+      ref[3+a]->data()[i]=.5*(oldB[a].data()[i]+ref[3+a]->data()[i]);
+
+  selectGpu(true);
+  const gpu::MagneticHostBox support={{1,1,1},{13,13,13}};
+  require(gpu::saveCowanLeapfrogMagnetic(device,support),
+          "Could not snapshot the native B half layer");
+  const gpu::MagneticCPMLTerm terms[6]={};
+  gpu::MagneticCPMLMemory history;
+  gpu::ElectricCPMLResponse response;
+  const auto token=gpu::prepareCowanVacuumCurl(device,EBElectricHaloView(),terms,&history,&support,true);
+  std::vector<double> corrections;
+  const std::size_t sides[]={2,2};
+  require(response.prepare(device,token,terms,corrections,sides) && response.onDevice(device),
+          "Leapfrog resident electric half-step preparation failed");
+
+  constexpr std::size_t count=193;
+  std::vector<gpu::TrialSeed> seeds(count);
+  std::vector<gpu::GatherChord> chords(count);
+  std::vector<gpu::GatherFields> expected(count),packed(count),resident(count);
+  const Vec origin;
+  const NativeHalo halo;
+  for (std::size_t n=0;n<count;++n) {
+    auto& p=seeds[n];
+    p.mass=SI::electronMass;
+    p.charge=n%3==0 ? SI::elementaryCharge : -SI::elementaryCharge;
+    p.fresh=n%2==0;
+    Vec x;
+    for (unsigned d=0;d<3;++d) {
+      x[d]=h*(4.+((n/(d+1)+d)%6)+.125*((n+d)%5));
+      p.x[d]=x[d];
+      p.u[d]=d==2 ? 21.+n*.0375 : .025*(int((n+d)%7)-3);
+      p.externalE[d]=.25e6*(d+1);
+      p.externalB[d]=.0025*d;
+      chords[n].start[d]=chords[n].middle[d]=x[d]/h;
+    }
+    chords[n].slot=n;
+    auto& e=expected[n].electric;
+    longitudinal_shape::weights(g,origin,x,x,
+      [&](unsigned a,long long i,long long j,long long k,double w) {
+        const auto value=(*ref[a])(i,j,k);
+        e[a]+=.5*w*(value+value);
+      },longitudinal_shape::Shape::LinearBinomial3,true);
+    const auto b=binomialXZMagneticSample(reference,origin,x,halo);
+    for (unsigned d=0;d<3;++d) expected[n].magnetic[d]=b[d];
+  }
+  const gpu::GatherBox box={{2,2,2},{12,12,12}};
+  gpu::TrialOrbits orbits;
+  require(orbits.begin(seeds) &&
+          gpu::gatherBinomialXZ(reference,nullptr,box,chords.data(),packed.data(),count),
+          "Could not gather packed leapfrog fields");
+  const auto uploadBefore=gpu::resourceUsage().uploadBytes;
+  require(gpu::gatherBinomialXZ(device,nullptr,box,chords.data(),resident.data(),count,&orbits),
+          "Could not gather resident leapfrog fields");
+  require(gpu::resourceUsage().uploadBytes-uploadBefore==count*sizeof(gpu::GatherChord),
+          "Resident leapfrog gather sent additional field samples from host");
+  require(orbits.advanceLeapfrog(g.dt,SI::c,count),"Could not advance resident leapfrog rows");
+  std::vector<gpu::TrialState> endpoint;
+  orbits.downloadStates(endpoint);
+  for (std::size_t n=0;n<count;++n) {
+    Vec x,u,e,b;
+    const auto& p=seeds[n];
+    for (unsigned d=0;d<3;++d) {
+      require(std::abs(packed[n].electric[d]-expected[n].electric[d])<1.e-7 &&
+              std::abs(packed[n].magnetic[d]-expected[n].magnetic[d])<1.e-14 &&
+              std::abs(resident[n].electric[d]-packed[n].electric[d])<1.e-7 &&
+              std::abs(resident[n].magnetic[d]-packed[n].magnetic[d])<1.e-14,
+              "Explicit field gather confused native E or magnetic half layers");
+      x[d]=p.x[d]; u[d]=p.u[d];
+      e[d]=expected[n].electric[d]+p.externalE[d];
+      b[d]=expected[n].magnetic[d]+p.externalB[d];
+    }
+    if (p.fresh) RelativisticBorisPusher::pushMomentum(u,e,b,-p.charge,p.mass,.5*g.dt);
+    RelativisticBorisPusher::pushMomentum(u,e,b,p.charge,p.mass,g.dt);
+    RelativisticBorisPusher::pushPosition(x,u,g.dt);
+    for (unsigned d=0;d<3;++d)
+      require(std::abs(endpoint[n].x[d]-x[d])<1.e-18 &&
+              std::abs(endpoint[n].u[d]-u[d])<1.e-12,
+              "Device leapfrog kick or drift differs from the CPU Boris reference");
+  }
+  require(gpu::installCowanVacuumCurl(device,token),"Missing native electric commit");
+  gpu::materializeCowanMagnetic(device);
+  std::cout<<"Packed and resident leapfrog match CPU at "<<count
+           <<" points with moving and newly active particles\n";
+}
+
+void checkPlanarHybrid(bool midpoint=false)
+{
+  using source_coupling_math::Vec;
+  constexpr std::size_t count=257;
+  constexpr unsigned ordinarySteps=4, fringeSteps=16;
+  constexpr double dz=8.362174943572689e-7;
+  const EBGridGeometry g(18,18,136,4.e-5,4.e-5,dz,dz/SI::c,EBMaxwellSolver::CowanZ);
+  EBFieldGrid grid(g);
+  const auto native=fields(grid);
+  for (unsigned a=0;a<6;++a)
+    seed(*native[a],.83*a,a<3 ? 4.e6 : 4.e6/SI::c);
+
+  prescribed_orbit::BoostedPlanarUndulator planar;
+  planar.gamma=929.1305492858543;
+  planar.gammaBetaC=SI::c*std::sqrt((planar.gamma-1.)*(planar.gamma+1.));
+  auto& magnet=planar.magnet;
+  magnet.center[2]=.11;
+  magnet.length=.0234;
+  magnet.waveNumber=2.*std::acos(-1.)/magnet.length;
+  magnet.peakField=1.092714657005*magnet.waveNumber*SI::electronMass*SI::c/SI::elementaryCharge;
+  magnet.fringeExtent=std::sqrt(-2.*std::log(1.e-9))/magnet.waveNumber;
+  magnet.cosine=0.;
+  magnet.sine=1.;
+
+  const double time=6.e-16;
+  // Vacuum, entrance fringe, analytic body, off-aperture body, crossing
+  // the body end into the exit fringe, and vacuum on the downstream side.
+  const double locations[]={-magnet.fringeExtent-.006,-.0025,.00585,.007,
+                             magnet.length-.0005,magnet.length+magnet.fringeExtent+.006};
+  const bool mapped[]={true,false,true,false,false,true};
+  const bool fringe[]={false,true,false,false,true,false};
+  Vec origin;
+  origin[0]=origin[1]=-.000337;
+  origin[2]=(magnet.center[2]+locations[0]-planar.gammaBetaC*time)/planar.gamma-12.*dz;
+  const double spacing[]={g.dx,g.dy,g.dz};
+  const gpu::GatherBox box={{5,5,9},{13,16,125}};
+  const source_coupling_math::NativeHalo halo;
+  std::vector<gpu::TrialSeed> seeds(count);
+  std::vector<gpu::GatherChord> chords(count);
+  std::vector<gpu::GatherFields> sampled(count);
+  std::array<std::vector<gpu::TrialState>,2> expected{
+    {std::vector<gpu::TrialState>(count),std::vector<gpu::TrialState>(count)}};
+  std::array<double,6> pathSeparation{};
+  std::array<unsigned,6> groupCounts{};
+
+  for (std::size_t row=0;row<count;++row) {
+    const auto slot=(73*row+5)%count;
+    const auto group=row%6;
+    ++groupCounts[group];
+    auto& p=seeds[slot];
+    const unsigned release=(slot/7)%3;
+    p.previousSelfHalf=(release==0 ? 0. : release==1 ? .5 : .1875)*g.dt;
+    p.fresh=release==0;
+    p.charge=slot%5==0 ? SI::elementaryCharge : -SI::elementaryCharge;
+    p.mass=SI::electronMass;
+    p.x[0]=(static_cast<int>(slot%37)-18)*1.8e-6;
+    p.x[1]=(group==3 ? 211.e-6 : 0.)+(static_cast<int>((slot/3)%21)-10)*1.4e-6;
+    p.x[2]=(magnet.center[2]+locations[group]+(static_cast<int>(slot%7)-3)*8.e-6
+            -planar.gammaBetaC*time)/planar.gamma;
+    p.u[0]=.018*(static_cast<int>(slot%11)-5);
+    p.u[1]=.0017*(static_cast<int>(slot%9)-4);
+    p.u[2]=.18+.002*(slot%29);
+    auto& chord=chords[row];
+    chord.slot=slot;
+    Vec start,initialU;
+    for (unsigned d=0;d<3;++d) {
+      start[d]=p.x[d];
+      initialU[d]=p.u[d];
+      chord.start[d]=chord.middle[d]=(p.x[d]-origin[d])/spacing[d];
+    }
+    Vec gridE;
+    longitudinal_shape::weights(g,origin,start,start,
+      [&](unsigned a,long long i,long long j,long long k,double weight) {
+        gridE[a]+=weight*(*native[a])(i,j,k);
+      },longitudinal_shape::Shape::LinearBinomial3,true);
+    const auto gridB=source_coupling_math::binomialXZMagneticSample(grid,origin,start,halo);
+    for (unsigned d=0;d<3;++d) {
+      sampled[row].electric[d]=gridE[d];
+      sampled[row].magnetic[d]=gridB[d];
+    }
+    if (midpoint) continue;
+
+    Vec kicked=initialU;
+    if (p.previousSelfHalf>0.)
+      RelativisticBorisPusher::pushMomentum(kicked,gridE,gridB,p.charge,p.mass,p.previousSelfHalf);
+    RelativisticBorisPusher::pushMomentum(kicked,gridE,gridB,p.charge,p.mass,.5*g.dt);
+    const auto boris=[&](unsigned steps) {
+      Vec x=start,u=kicked;
+      const double h=g.dt/steps;
+      for (unsigned j=0;j<steps;++j) {
+        RelativisticBorisPusher::pushPosition(x,u,.5*h);
+        const double point[]={x[0],x[1],x[2]};
+        double e[3],b[3];
+        planar.sampleBox(point,time+(j+.5)*h,e,b);
+        Vec extE,extB;
+        for (unsigned d=0;d<3;++d) { extE[d]=e[d]; extB[d]=b[d]; }
+        RelativisticBorisPusher::pushMomentum(u,extE,extB,p.charge,p.mass,h);
+        RelativisticBorisPusher::pushPosition(x,u,.5*h);
+      }
+      return gpu::TrialState{{x[0],x[1],x[2]},{u[0],u[1],u[2]}};
+    };
+    expected[0][row]=boris(ordinarySteps);
+    auto& hybrid=expected[1][row];
+    for (unsigned d=0;d<3;++d) {
+      hybrid.x[d]=start[d];
+      hybrid.u[d]=kicked[d];
+    }
+    const bool accepted=forward_planar_orbit::advance(planar,hybrid.x,hybrid.u,time,g.dt,
+                                                      p.charge,p.mass,SI::c);
+    require(accepted==mapped[group],"Hybrid fixture did not exercise its expected map route");
+    if (!accepted) {
+      const bool nearFringe=forward_planar_orbit::touchesFringe(planar,start[2],time,g.dt,SI::c);
+      require(nearFringe==fringe[group],"Hybrid fixture did not separate the fringe and body fallback");
+      hybrid=boris(nearFringe ? fringeSteps : ordinarySteps);
+    }
+    const auto other=group==3 ? boris(fringeSteps) : expected[0][row];
+    for (unsigned d=0;d<3;++d)
+      pathSeparation[group]=std::max(pathSeparation[group],std::abs(hybrid.u[d]-other.u[d]));
+  }
+  selectGpu(true);
+  if (midpoint) {
+    gpu::TrialOrbits orbits;
+    std::vector<gpu::GatherFields> gathered(count);
+    require(orbits.begin(seeds) && gpu::gatherBinomialXZ(grid,nullptr,box,chords.data(),gathered.data(),
+                                                       count,&orbits),"Mixed midpoint gather was skipped");
+    const auto launches=gpu::launchCount();
+    std::size_t checked=0, accepted=0;
+    double positionError=0., momentumError=0.;
+    long double externalError=0., workError=0., gridWorkMaximum=0., externalWorkMaximum=0.;
+    require(orbits.advanceForwardPlanarMidpoint(time,g.dt,SI::c,count,planar,
+      [&](std::size_t first,std::size_t rows,const gpu::TrialState* output,const double* external) {
+        require(first==checked && rows<=count-first,"Midpoint device result lost its input row order");
+        for (std::size_t j=0;j<rows;++j) {
+          const auto row=first+j;
+          const auto group=row%6;
+          const auto& seed=seeds[chords[row].slot];
+          RelativisticParticleSI initial;
+          initial.mass=seed.mass;
+          initial.charge=seed.charge;
+          Vec electric,magnetic;
+          for (unsigned d=0;d<3;++d) {
+            initial.position[d]=seed.x[d];
+            initial.properVelocity[d]=seed.u[d];
+            electric[d]=sampled[row].electric[d];
+            magnetic[d]=sampled[row].magnetic[d];
+            const double de=std::abs(gathered[row].electric[d]-electric[d]);
+            const double db=std::abs(gathered[row].magnetic[d]-magnetic[d]);
+            if (!(de<1.e-7 && db<1.e-14)) {
+              std::ostringstream failure;
+              failure<<std::scientific<<std::setprecision(17)
+                     <<"Work-matched midpoint gather mismatch on row "<<row
+                     <<" group "<<group<<" axis "<<d<<" abs E difference="<<de<<" abs B difference="<<db;
+              throw std::runtime_error(failure.str());
+            }
+          }
+          auto expected=initial;
+          BorisWork cpuWork;
+          const bool mappedCpu=work_matched_planar::advance(planar,expected,electric,magnetic,time,g.dt,cpuWork);
+          require(mappedCpu==mapped[group],"Midpoint fixture did not exercise its expected route");
+          if (!mappedCpu) {
+            require(std::isnan(output[j].x[0]) && external[j]==0.,
+                    "Device midpoint must defer fringe and off-aperture rows to the host");
+            continue;
+          }
+          ++accepted;
+          Vec position,momentum;
+          for (unsigned d=0;d<3;++d) {
+            position[d]=output[j].x[d];
+            momentum[d]=output[j].u[d];
+            const double dx=std::abs(position[d]-expected.position[d]);
+            const double du=std::abs(momentum[d]-expected.properVelocity[d]);
+            if (!(dx<=2.e-18 && du<=2.e-12)) {
+              Vec deviceE,deviceB;
+              for (unsigned axis=0;axis<3;++axis) {
+                deviceE[axis]=gathered[row].electric[axis];
+                deviceB[axis]=gathered[row].magnetic[axis];
+              }
+              auto deviceForceExpected=initial;
+              BorisWork deviceForceWork;
+              const bool mappedWithDeviceForce=work_matched_planar::advance(
+                  planar,deviceForceExpected,deviceE,deviceB,time,g.dt,deviceForceWork);
+              Vec devicePosition,deviceMomentum;
+              for (unsigned axis=0;axis<3;++axis) {
+                devicePosition[axis]=output[j].x[axis];
+                deviceMomentum[axis]=output[j].u[axis];
+              }
+              const long double restEnergy=static_cast<long double>(initial.mass)*SI::c*SI::c;
+              const long double gridChange=source_coupling_math::chargeWork(initial.charge,electric,
+                  initial.position,devicePosition)/restEnergy;
+              const long double kineticChange=source_coupling_math::deltaGamma(initial.properVelocity,deviceMomentum);
+              std::ostringstream failure;
+              failure<<std::scientific<<std::setprecision(17)
+                     <<"Work-matched midpoint endpoint mismatch on row "<<row
+                     <<" group "<<group<<" axis "<<d
+                     <<" position GPU/CPU/abs difference="<<position[d]<<'/'<<expected.position[d]<<'/'<<dx
+                     <<" proper velocity GPU/CPU/abs difference="<<momentum[d]<<'/'<<expected.properVelocity[d]<<'/'<<du
+                     <<" CPU accepted with GPU-gathered fields="<<mappedWithDeviceForce
+                     <<" CPU endpoint with GPU-gathered fields="<<deviceForceExpected.position[d]
+                     <<'/'<<deviceForceExpected.properVelocity[d]
+                     <<" GPU/CPU E="<<deviceE[0]<<','<<deviceE[1]<<','<<deviceE[2]
+                     <<'/'<<electric[0]<<','<<electric[1]<<','<<electric[2]
+                     <<" GPU/CPU B="<<deviceB[0]<<','<<deviceB[1]<<','<<deviceB[2]
+                     <<'/'<<magnetic[0]<<','<<magnetic[1]<<','<<magnetic[2]
+                     <<" GPU full position="<<devicePosition[0]<<','<<devicePosition[1]<<','<<devicePosition[2]
+                     <<" CPU full position="<<expected.position[0]<<','<<expected.position[1]<<','<<expected.position[2]
+                     <<" GPU full momentum="<<deviceMomentum[0]<<','<<deviceMomentum[1]<<','<<deviceMomentum[2]
+                     <<" CPU full momentum="<<expected.properVelocity[0]<<','<<expected.properVelocity[1]<<','<<expected.properVelocity[2]
+                     <<" full initial momentum="<<initial.properVelocity[0]<<','<<initial.properVelocity[1]<<','<<initial.properVelocity[2]
+                     <<" device kinetic/grid/external delta gamma="<<kineticChange<<'/'<<gridChange<<'/'<<external[j]
+                     <<" work defect over mc2="<<kineticChange-gridChange-external[j];
+              throw std::runtime_error(failure.str());
+            }
+            positionError=std::max(positionError,dx);
+            momentumError=std::max(momentumError,du);
+          }
+          const long double restEnergy=static_cast<long double>(initial.mass)*SI::c*SI::c;
+          const long double gridWork=source_coupling_math::chargeWork(initial.charge,electric,
+              initial.position,position)/restEnergy;
+          const long double delta=source_coupling_math::deltaGamma(initial.properVelocity,momentum);
+          const long double de=std::abs(external[j]-cpuWork.prescribedWork/restEnergy);
+          const long double dw=std::abs(delta-external[j]-gridWork);
+          const long double tolerance=16.L*std::numeric_limits<double>::epsilon()*
+              source_coupling_math::gammaLD(momentum);
+          require(de<=tolerance && dw<=tolerance,"Device midpoint did not match external or chord work");
+          externalError=std::max(externalError,de);
+          workError=std::max(workError,dw);
+          gridWorkMaximum=std::max(gridWorkMaximum,std::abs(gridWork));
+          externalWorkMaximum=std::max(externalWorkMaximum,std::abs(static_cast<long double>(external[j])));
+        }
+        checked+=rows;
+      }),"Device did not advance mixed planar midpoint orbits");
+    require(gpu::launchCount()>launches && checked==count && accepted==groupCounts[0]+groupCounts[2]+groupCounts[5]
+            && gridWorkMaximum>1.e-7 && externalWorkMaximum>1.e-4,
+            "Midpoint device check did not exercise nonzero grid and external work");
+    std::cout<<"Mixed planar GPU midpoint: rows="<<count<<" vacuum="<<groupCounts[0]+groupCounts[5]
+             <<" analytic="<<groupCounts[2]<<" ordinary_to_host="<<groupCounts[3]
+             <<" fringe_to_host="<<groupCounts[1]+groupCounts[4]
+             <<" max_position_m="<<positionError<<" max_u_over_c="<<momentumError
+             <<" max_external_delta_gamma_difference="<<externalError
+             <<" max_chord_work_defect_over_mc2="<<workError<<'\n';
+    return;
+  }
+  for (unsigned group : {1u,2u,3u,4u})
+    require(pathSeparation[group]>1.e-8,"Fixture cannot distinguish the hybrid branch from a wrong path");
+
+  double positionError=0.,momentumError=0.;
+  for (unsigned method=0;method<2;++method) {
+    gpu::TrialOrbits orbits;
+    std::vector<gpu::GatherFields> gathered(count);
+    require(orbits.begin(seeds) && gpu::gatherBinomialXZ(grid,nullptr,box,chords.data(),gathered.data(),
+                                                       count,&orbits),"Mixed hybrid gather was skipped");
+    const auto before=gpu::launchCount();
+    require(orbits.advanceSplitLeapfrog(time,g.dt,ordinarySteps,SI::c,count,planar,
+                                       method==0 ? 0 : fringeSteps),
+            "Device did not advance mixed hybrid orbits");
+    require(gpu::launchCount()>before,"Hybrid orbit check never executed on the device");
+    std::vector<gpu::TrialState> output;
+    orbits.downloadStates(output);
+    require(output.size()==count,"Mixed hybrid output row count changed");
+    for (std::size_t row=0;row<count;++row)
+      for (unsigned d=0;d<3;++d) {
+        require(std::abs(gathered[row].electric[d]-sampled[row].electric[d])<1.e-7 &&
+                std::abs(gathered[row].magnetic[d]-sampled[row].magnetic[d])<1.e-14,
+                "Mixed hybrid gather changed signed CPU fields");
+        const double dx=std::abs(output[row].x[d]-expected[method][row].x[d]);
+        const double du=std::abs(output[row].u[d]-expected[method][row].u[d]);
+        require(dx<=2.e-18 && du<=2.e-12,"Hybrid endpoint differs from the CPU path or original row");
+        positionError=std::max(positionError,dx);
+        momentumError=std::max(momentumError,du);
+      }
+  }
+  std::cout<<"Mixed planar GPU launch: rows="<<count<<" vacuum="
+           <<groupCounts[0]+groupCounts[5]<<" analytic="<<groupCounts[2]
+           <<" ordinary="<<groupCounts[3]<<" fringe="<<groupCounts[1]+groupCounts[4]
+           <<" max_position_m="<<positionError<<" max_u_over_c="<<momentumError<<'\n';
+}
+
 void checkPotentials()
 {
   const double x[] = {-1.11, 0.77, -0.62, 0.11}, y[] = {0.15, -0.5, 0.77, 0.43};
@@ -991,6 +1373,8 @@ int main(int argc,char** argv)
     }
     if (argc==2 && std::string(argv[1])=="--screen-budget") { checkScreenBudget(); return 0; }
     if (argc==2 && std::string(argv[1])=="--reference-budget") { checkLargePotentials(true); return 0; }
+    if (argc==2 && std::string(argv[1])=="--planar-hybrid") { checkPlanarHybrid(); return 0; }
+    if (argc==2 && std::string(argv[1])=="--planar-midpoint") { checkPlanarHybrid(true); return 0; }
     for (unsigned mask = 0; mask < 4; ++mask) checkFields(mask);
     checkPairedCowan();
     checkPairedElectricCPML();
@@ -998,6 +1382,9 @@ int main(int argc,char** argv)
     checkResidentElectric(8);
     checkResidentElectric(15);
     checkGather();
+    checkLeapfrog();
+    checkPlanarHybrid();
+    checkPlanarHybrid(true);
     checkOrderedDepositGaps();
     checkOrderedLowerHaloReuse();
     checkDeposit();

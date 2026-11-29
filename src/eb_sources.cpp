@@ -1,5 +1,6 @@
 #include "eb_sources.h"
 #include "conservative_particle_step.h"
+#include "prescribed_planar_undulator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -378,72 +379,24 @@ namespace aprl
         return;
       }
 
-    Double transverseShape = 0.0;
-    Double longitudinalShape = 0.0;
-    if (z >= 0.0 && z <= length)
-      {
-        transverseShape = std::sin(waveNumber_ * z);
-        longitudinalShape = std::cos(waveNumber_ * z);
-        if (undulatorPhase != 0.0)
-          {
-            transverseShape = std::sin(waveNumber_ * z + undulatorPhase);
-            longitudinalShape = std::cos(waveNumber_ * z + undulatorPhase);
-          }
-        if (endRampPeriods > 0.0)
-          {
-            const Double ramp = endRampPeriods * period;
-            const Double distance = std::min(z, length - z);
-            if (distance < ramp)
-              {
-                const Double phase = 0.5 * kTwoPi * distance / ramp;
-                const Double envelope = 0.5 * (1.0 - std::cos(phase));
-                const Double derivative = 0.25 * kTwoPi / ramp *
-                  std::sin(phase) * (z < ramp ? 1.0 : -1.0);
-                /* B_perp=-g'/k and B_z~g keep div(B)=0 and zero net kick. */
-                transverseShape = envelope * transverseShape -
-                  derivative / waveNumber_ * longitudinalShape;
-                longitudinalShape *= envelope;
-              }
-          }
-      }
-    else if (gaussianFringe)
-      {
-        const Double fringeCoordinate = z < 0.0 ? z : z - length;
-        const Double distance = std::abs(fringeCoordinate);
-        if (distance >= fringeExtent_) return;
+    prescribed_orbit::PlanarUndulator planar;
+    copyPlanarCoefficients(planar);
+    planar.sampleRelative(relative[0],relative[1],z,fields.magnetic);
+  }
 
-        /* The legacy Gaussian end field had infinite support (and therefore
-         * no usable interaction boundary).  A quintic compact-support taper
-         * makes both g and dg/dz vanish at the declared edge.  Defining the
-         * transverse shape from -g'/k preserves div(B)=0 through the taper. */
-        const Double q = distance / fringeExtent_;
-        const Double q2 = q * q;
-        const Double q3 = q2 * q;
-        const Double q4 = q3 * q;
-        const Double q5 = q4 * q;
-        const Double taper = 1.0 - 10.0 * q3 + 15.0 * q4 - 6.0 * q5;
-        const Double taperDerivative =
-          (-30.0 * q2 + 60.0 * q3 - 30.0 * q4) / fringeExtent_;
-        const Double gaussian = std::exp(-0.5 *
-          std::pow(waveNumber_ * distance, 2.0));
-        longitudinalShape = gaussian * taper;
-        const Double derivativeByDistance = gaussian *
-          (taperDerivative - waveNumber_ * waveNumber_ * distance * taper);
-        transverseShape = z < 0.0
-          ? derivativeByDistance / waveNumber_
-          : -derivativeByDistance / waveNumber_;
-      }
-    else
-      return;
-
-    const Double transverseCoordinate =
-      relative[0] * cosineAngle_ + relative[1] * sineAngle_;
-    const Double transverseField = peakMagneticField *
-      std::cosh(waveNumber_ * transverseCoordinate) * transverseShape;
-    fields.magnetic[0] = transverseField * cosineAngle_;
-    fields.magnetic[1] = transverseField * sineAngle_;
-    fields.magnetic[2] = peakMagneticField *
-      std::sinh(waveNumber_ * transverseCoordinate) * longitudinalShape;
+  void SIMagneticElement::copyPlanarCoefficients(prescribed_orbit::PlanarUndulator& out) const
+  {
+    if (!prepared_ || type!=SIMagnetType::PlanarUndulator)
+      throw std::logic_error("Expected a prepared planar undulator");
+    for (unsigned d=0;d<3;++d) out.center[d]=center[d];
+    out.length=length;
+    out.waveNumber=waveNumber_;
+    out.peakField=peakMagneticField;
+    out.cosine=cosineAngle_;
+    out.sine=sineAngle_;
+    out.phase=undulatorPhase;
+    out.ramp=endRampPeriods*period;
+    out.fringeExtent=fringeExtent_;
   }
 
   Double SIMagneticElement::physicalEntranceLab() const
@@ -508,6 +461,14 @@ namespace aprl
   {
     if (prescribedLabWaves_.empty() && prescribedLabMagnets_.size()==1 &&
         prescribedLabMagnets_[0].type==SIMagnetType::UniformDipole)
+      return &prescribedLabMagnets_[0];
+    return nullptr;
+  }
+
+  const SIMagneticElement* SIFieldSourceSet::solePrescribedPlanarUndulator() const
+  {
+    if (prescribedLabWaves_.empty() && prescribedLabMagnets_.size()==1 &&
+        prescribedLabMagnets_[0].type==SIMagnetType::PlanarUndulator)
       return &prescribedLabMagnets_[0];
     return nullptr;
   }

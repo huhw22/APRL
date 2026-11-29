@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+**GPU 独立测试版（2026-11-29）。** [验证范围和用法](docs/releases/gpu-test-20261129.md)
+
 当前发行版为 **APRL 2.1.1**（`v2.1.1`）。虚拟屏记录粒子加速度辐射的时域电场和磁场，频谱可离线计算。开放边界参考电势由多个 MPI 进程分担，自洽残差所需的逐粒子取场由 OpenMP 线程并行计算。[发行说明](docs/releases/2.1.1.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
 
 APRL 的英文全称为 **Accelerator Particles and Radiation in Lorentz
@@ -11,23 +13,25 @@ Frames**。APRL 是采用 C++/MPI 实现的加速器粒子与辐射模拟程序�
 
 本研究分支增加可选的 CUDA 和海光 DTK 加速，覆盖 Cowan 场推进、部分自洽粒子试算、守恒沉积、开放参考势和时域辐射屏，可按 MPI 进程限制设备数组显存。[构建、运行和验证说明](docs/zh_CN/GPU.md)
 
-## 2.1 用户可选算法
+## 粒子时间推进与沉积形状
 
-正式程序只接受下面两种粒子—场耦合方法：
+本分支通过 `mesh.source_time_integrator` 选择时间推进。支持条件内的单 MPI、移动 Cowan 和匹配的 x/z 三点形状优先使用显式交错 Boris。
 
-| 方法 | `mesh.longitudinal_shape` | 使用定位 |
+| 设置 | 推进方式 | 使用范围 |
 |---|---|---|
-| 能量守恒＋三点核抑制 | `linear-binomial3` | 默认且首选 |
-| 能量守恒＋五次补偿（此前称“动量匹配”） | `quintic-compensated` | 备选对照；不保证严格总纵向动量守恒 |
+| `auto` | 优先使用显式交错 Boris | 支持条件以外用原容差中点法 |
+| `staggered-boris` | 整时刻取自场，提交一次电流，并可对子步中的已知外场细化 | CPU 多 MPI 配普通屏，GPU 单 MPI，匹配的 x/z 三点形状 |
+| `midpoint-two` | 每个有活动粒子的场步固定两轮中点试算 | 能量交换对照 |
+| `midpoint-converged` | 按原力和做功容差迭代 | 严格中点对照和旧卡兼容 |
 
-两者固定使用 `particle_coupling: conservative-source`、`current_filter: none`。
-省略算法键时也选择三点核；显式选择 Boris、简单线性、七点/notch、未知算法或额外实验电流滤波时，
-在读卡阶段直接报错，没有可绕过限制的旧算法命令行开关。底层数学参考例程仅供验证。
+旧卡省略时间推进方式时沿用原容差的 `midpoint-converged`，包括写有 `particle_coupling: conservative-source` 的卡。新卡可显式设置 `source_time_integrator: auto`，在支持的配置下优先使用交错 Boris。若未指定旧耦合键，单独启用 `undulator_particle_pusher: forward-analytic` 也会采用自动选择。解析后的模式写入运行清单。三点形状 `linear-binomial3` 是默认，五次补偿 `quintic-compensated` 适用于中点法。
+
+FEL 辐射计算按场屏相位、绝对带能和增益检验分辨率。若关注实验室系电子微小的平均净失能，需单独做加密对照。计算系做功残差衡量的是离散轨迹与沉积电流的功交换一致性。
 
 ```yaml
 mesh:
   field_solver: cowan-z
-  particle_coupling: conservative-source
+  source_time_integrator: auto
   longitudinal_shape: linear-binomial3  # 备选 quintic-compensated
   # 省略此项时随纵向核选择默认值。
   # transverse_x_shape: linear-binomial3
@@ -35,11 +39,10 @@ mesh:
   self_field_feedback: true
 ```
 
-两种算法均要求Cowan移动窗、配套参考供场、held固定面HDF5输入和自场反馈；
-旧固定网格/Boris卡，以及checkpoint/退休路线不属于本版正式输入。
+两类推进共用 Cowan 移动窗、配套参考供场、held 固定面 HDF5 输入和电荷匹配的电流沉积。要求更多粒子采样时，显式推进用整数时刻的自场半踢围住外场子步，网格仍推进一次。CPU 多 MPI 或多子步的显式路径支持原生场屏与普通粒子屏。在 GPU 上，单个平面波荡器的多子步外场在卡上计算。虚拟 LW 屏、五次补偿或粒子子步功账本使用中点推进。
 
 上面只是算法设置；完整工况从[示例卡](config/example.yaml)开始，按实际束流设置网格、磁铁和探测器。
-使用 `aprl --version` 确认程序版本，使用 `aprl --help` 查看这两个选项。
+使用 `aprl --version` 确认程序版本，使用 `aprl --help` 查看推进选项。
 
 ## 已测试的适用结论与限制
 

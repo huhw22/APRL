@@ -4,7 +4,7 @@ units: {length: micrometer, time: femtosecond}
 runtime: {mode: throughput, resource_monitor: {enabled: false}}
 output: {overwrite: false, manifest: output/example/run-manifest.yaml}
 mesh:
-  particle_coupling: conservative-source
+  source_time_integrator: auto
   longitudinal_shape: linear-binomial3
   self_field_feedback: true
   field_solver: cowan-z

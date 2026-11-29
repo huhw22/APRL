@@ -132,7 +132,10 @@ namespace aprl
             "duration", "boost_gamma", "particle_steps_per_undulator_period",
             "maximum_particle_substeps", "longitudinal", "lengths",
             "resolution", "ballistic_outside_transverse",
-            "self_field_feedback", "one_way_source_diagnostic", "moving_window", "particle_coupling", "longitudinal_shape", "transverse_x_shape", "mpi_particle_balance"
+            "self_field_feedback", "one_way_source_diagnostic", "moving_window",
+            "particle_coupling", "source_time_integrator", "longitudinal_shape",
+            "transverse_x_shape", "mpi_particle_balance", "undulator_particle_pusher",
+            "undulator_fringe_max_substep_s"
           });
           const YAML::Node longitudinal = mesh["longitudinal"];
           if (mesh["mpi_particle_balance"])
@@ -712,10 +715,21 @@ namespace aprl
       openTransverseReference(false), cpmlStartup("standard"), cpmlStartupDirectory(), referenceDirectory()
   {}
 
+  const char* sourceTimeIntegratorName(SourceTimeIntegrator mode)
+  {
+    switch (mode) {
+      case SourceTimeIntegrator::Auto: return "auto";
+      case SourceTimeIntegrator::StaggeredBoris: return "staggered-boris";
+      case SourceTimeIntegrator::MidpointTwo: return "midpoint-two";
+      case SourceTimeIntegrator::MidpointConverged: return "midpoint-converged";
+    }
+    throw std::logic_error("Invalid source time integrator");
+  }
+
   MeshConfig::MeshConfig()
     : cellSize(0.0), extent(0.0), center(0.0), duration(0.0),
       boostGamma(1.0), particleStepsPerUndulatorPeriod(1024),
-      maximumParticleSubsteps(4096),
+      maximumParticleSubsteps(4096), undulatorFringeMaxSubstepS(0.0),
       fieldSolver(EBMaxwellSolver::CowanZ),
       currentFilter(EBCurrentFilter::None),
       selfFieldFeedback(true),
@@ -725,6 +739,8 @@ namespace aprl
 #else
       conservativeSourceCoupling(true),
 #endif
+      sourceTimeIntegrator(SourceTimeIntegrator::MidpointConverged),
+      forwardAnalyticUndulator(false),
       longitudinalQuintic(false),
       longitudinalNotch(false),
 #ifdef APRL_INTERNAL_REFERENCE_ALGORITHMS
@@ -1085,15 +1101,12 @@ namespace aprl
         result.mesh.longitudinalBinomial3 = shape == "linear-binomial3";
       }
 #else
-    // The installed solver exposes exactly two validated coupling choices.
-    // Low-level reference kernels remain available to unit tests, never as
-    // an input-card fallback or a switch on the production executable.
+    // Both time integrators use the same orbit-current infrastructure.
     if (mesh["particle_coupling"] &&
         mesh["particle_coupling"].as<std::string>() != "conservative-source")
       throw configError(mesh["particle_coupling"],
-        "APRL 2.1 supports only particle_coupling: conservative-source; "
-        "select longitudinal_shape: linear-binomial3 (recommended) or "
-        "quintic-compensated. Boris coupling is no longer supported.");
+        "particle_coupling accepts only conservative-source; "
+        "select mesh.source_time_integrator: staggered-boris for the new time integrator.");
     if (mesh["longitudinal_shape"])
       {
         const std::string shape = mesh["longitudinal_shape"].as<std::string>();
@@ -1106,6 +1119,55 @@ namespace aprl
         result.mesh.longitudinalBinomial3 = shape == "linear-binomial3";
       }
 #endif
+    // Explicitly selected legacy cards retain their original stopping policy.
+    if (mesh["particle_coupling"] && result.mesh.conservativeSourceCoupling)
+      result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::MidpointConverged;
+    if (const YAML::Node selector = mesh["source_time_integrator"])
+      {
+        const auto name = selector.as<std::string>();
+        if (name == "auto")
+          result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::Auto;
+        else if (name == "staggered-boris")
+          result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::StaggeredBoris;
+        else if (name == "midpoint-two")
+          result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::MidpointTwo;
+        else if (name == "midpoint-converged")
+          result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::MidpointConverged;
+        else
+          throw configError(selector, "mesh.source_time_integrator must be auto, "
+            "staggered-boris, midpoint-two, or midpoint-converged");
+        if (!result.mesh.conservativeSourceCoupling)
+          throw configError(selector, "mesh.source_time_integrator requires particle_coupling: conservative-source");
+      }
+    if (const YAML::Node selector = mesh["undulator_particle_pusher"])
+      {
+        const auto name = selector.as<std::string>();
+        if (name != "boris" && name != "forward-analytic")
+          throw configError(selector, "mesh.undulator_particle_pusher must be boris or forward-analytic");
+        result.mesh.forwardAnalyticUndulator = name == "forward-analytic";
+        // An explicitly requested new pusher may select its compatible
+        // integrator automatically. Old cards retain the original midpoint.
+        if (result.mesh.forwardAnalyticUndulator && !mesh["source_time_integrator"] &&
+            !mesh["particle_coupling"])
+          result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::Auto;
+        if (result.mesh.forwardAnalyticUndulator &&
+            (!result.mesh.conservativeSourceCoupling ||
+             (result.mesh.sourceTimeIntegrator != SourceTimeIntegrator::StaggeredBoris &&
+              result.mesh.sourceTimeIntegrator != SourceTimeIntegrator::MidpointTwo &&
+              result.mesh.sourceTimeIntegrator != SourceTimeIntegrator::Auto)))
+          throw configError(selector, "forward-analytic requires conservative-source with "
+            "mesh.source_time_integrator: staggered-boris, midpoint-two, or auto");
+      }
+    if (const YAML::Node fringeStep = mesh["undulator_fringe_max_substep_s"])
+      {
+        const Double limit = finiteDouble(fringeStep, "mesh.undulator_fringe_max_substep_s");
+        if (!(limit > 0.0))
+          throw configError(fringeStep, "mesh.undulator_fringe_max_substep_s must be positive");
+        if (!result.mesh.forwardAnalyticUndulator)
+          throw configError(fringeStep,
+            "mesh.undulator_fringe_max_substep_s requires undulator_particle_pusher: forward-analytic");
+        result.mesh.undulatorFringeMaxSubstepS = limit;
+      }
     // The production F3 profile smooths x and z. Reference-only kernels retain
     // their existing transverse basis unless a test explicitly selects F3 in x.
 #ifndef APRL_INTERNAL_REFERENCE_ALGORITHMS

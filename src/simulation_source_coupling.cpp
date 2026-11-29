@@ -1,10 +1,14 @@
 #include "simulation.h"
 #include "runtime_util.h"
+#ifdef APRL_HAS_GPU
+#include "gpu_fields.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <sstream>
 namespace aprl {
+
 bool Simulation::conservativeLongitudinalHandoff(const ParticleBoundaryHit& hit,
     const FieldVector<Double>& end) const {
  if(!sourceCoupling_||!movingWindow_||static_cast<unsigned>(hit.face)<4)return false;
@@ -14,7 +18,35 @@ bool Simulation::conservativeLongitudinalHandoff(const ParticleBoundaryHit& hit,
  return true;
 }
 void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
- auto& coupling=*sourceCoupling_;const Double cacheStart=performanceNow();coupling.begin(*fields_,localOriginBox_,particles_,config_.boundary.cpml.cells[0],config_.boundary.cpml.cells[1]);performanceSeconds_[CouplingCacheStage]+=performanceNow()-cacheStart;
+ auto& coupling=*sourceCoupling_;
+ if(coupling.explicitLeapfrog()) {
+   const Double cacheStart=performanceNow();
+   movingWindow_->particleHalo->clear(*fields_);
+   coupling.beginLeapfrog(*fields_,localOriginBox_,particles_,config_.boundary.cpml.cells[0],
+       config_.boundary.cpml.cells[1],particleSubsteps_,config_.energyLedger.enabled,
+       config_.energyLedger.enabled || !config_.detectors.particlePlanes.empty() ||
+       !config_.detectors.energyPlanes.empty() || config_.trajectory.enabled,
+       undulatorFringeSubsteps_);
+   if(undulatorFringeSubsteps_) coupling.configureForwardPlanar(sources_,frame_);
+   movingWindow_->particleHalo->exchangeAndInstall(*fields_);
+#ifdef APRL_HAS_GPU
+   if(preparedVacuumCurl)
+     coupling.enableLocalCurrent(config_.mesh.movingWindow.referenceSurfaceCurrent);
+   coupling.prepareLeapfrogOrbits(particles_,sources_,frame_,timeBoxSI_,fields_->geometry().dt);
+#endif
+   performanceSeconds_[CouplingCacheStage]+=performanceNow()-cacheStart;
+   pushDepositAndMigrate();
+   coupling.completeCurrent();
+   coupling.swapLeapfrogMagnetic();
+   // One explicit trajectory per active particle. No fixed point residual.
+   coupling.finish(step_+1,0,0.,0.);
+   return;
+ }
+ const Double cacheStart=performanceNow();
+ coupling.begin(*fields_,localOriginBox_,particles_,config_.boundary.cpml.cells[0],
+     config_.boundary.cpml.cells[1],undulatorFringeSubsteps_);
+ if(undulatorFringeSubsteps_) coupling.configureForwardPlanar(sources_,frame_);
+ performanceSeconds_[CouplingCacheStage]+=performanceNow()-cacheStart;
 #ifdef APRL_HAS_GPU
  coupling.enableLocalCurrent(config_.mesh.movingWindow.referenceSurfaceCurrent);
 #endif
@@ -51,6 +83,7 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
  auto savedScreen=std::move(radiationScreen_);
  auto savedDetectors=std::move(detectors_);config_.energyLedger.enabled=false;config_.trajectory.enabled=false;
  bool converged=false;unsigned iterations=0;Double force=0.,work=0.;
+ const bool fixedTwo=config_.mesh.sourceTimeIntegrator==SourceTimeIntegrator::MidpointTwo;
  const unsigned maximumIterations=64;
  std::array<Double,maximumIterations> forceHistory{},workHistory{};
  try {
@@ -58,7 +91,7 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
 #ifdef APRL_HAS_GPU
    if (!n) {
      coupling.prepareDeviceStarts(particles_,sources_,frame_,timeBoxSI_,fields_->geometry().dt,particleSubsteps_);
-     coupling.prepareInitialGather(particles_,fields_->geometry().dt,size_==1);
+     coupling.prepareInitialGather(particles_,fields_->geometry().dt,size_==1 && !undulatorFringeSubsteps_);
    }
 #endif
    pushDepositAndMigrate();coupling.completeCurrent();
@@ -68,7 +101,9 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
    MPI_Allreduce(&r[0],&force,1,MPI_DOUBLE,MPI_MAX,communicator_);MPI_Allreduce(local,total,3,MPI_DOUBLE,MPI_SUM,communicator_);
    work=total[2]==0.?0.:(total[1]>0.?total[0]/total[1]:total[0]);iterations=n+1;
    forceHistory[n]=force;workHistory[n]=work;
-   if(iterations>=(config_.mesh.oneWaySourceDiagnostic?1u:(total[2]>0.?2u:1u))&&force<1e-13&&work<1e-8){converged=true;break;}
+   const bool toleranceMet=iterations>=(config_.mesh.oneWaySourceDiagnostic?1u:(total[2]>0.?2u:1u))&&force<1e-13&&work<1e-8;
+   const bool accept=(fixedTwo && total[2]>0.) ? iterations==2 : toleranceMet;
+   if(accept){converged=true;break;}
   }
  }catch(...){config_.energyLedger.enabled=ledgerEnabled;config_.trajectory.enabled=trajectoryEnabled;detectors_=std::move(savedDetectors);radiationScreen_=std::move(savedScreen);throw;}
  config_.energyLedger.enabled=ledgerEnabled;config_.trajectory.enabled=trajectoryEnabled;detectors_=std::move(savedDetectors);radiationScreen_=std::move(savedScreen);
@@ -81,7 +116,24 @@ void Simulation::solveConservativeSourceStep(std::uint64_t preparedVacuumCurl) {
     !detectors_ && !radiationScreen_ && !particleWorkGeometry_;
  coupling.setReplay(true,endpointsOnly);pushDepositAndMigrate();coupling.completeCurrent();coupling.setReplay(false);coupling.finish(step_+1,iterations,force,work);
 }
-void Simulation::commitConservativeElectric() {
+void Simulation::commitConservativeElectric(std::uint64_t preparedVacuumCurl) {
+#ifndef APRL_HAS_GPU
+ (void)preparedVacuumCurl;
+#endif
+ if(sourceCoupling_->explicitLeapfrog()) {
+#ifdef APRL_HAS_GPU
+   if(preparedVacuumCurl) {
+     if(!gpu::installCowanVacuumCurl(*fields_,preparedVacuumCurl))
+       throw std::logic_error("Prepared staggered-Boris electric update was lost before commit");
+     halo_->sumSharedTangentialCurrent(*fields_);
+     sourceCoupling_->applyCurrentSource(-1.);
+     movingWindow_->fields->commitPreparedElectricBoundary(*fields_);
+     return;
+   }
+#endif
+   halo_->advanceElectric(*fields_,EBCurrentFilter::None);
+   return;
+ }
  sourceCoupling_->swapElectric();movingWindow_->fields->undoPreviewElectricBoundary(*fields_);
  halo_->sumSharedTangentialCurrent(*fields_);sourceCoupling_->applyCurrentSource(-1.);
  movingWindow_->fields->commitPreparedElectricBoundary(*fields_);

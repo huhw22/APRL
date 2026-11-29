@@ -42,6 +42,10 @@ namespace
     Buffer<CPMLPlane> planes;
     Buffer<double> history;
     EBFieldGrid* magneticGrid = nullptr;
+    const EBFieldGrid* leapfrogGrid = nullptr;
+    std::uint64_t leapfrogBaseRevision=0;
+    Buffer<double> previousMagnetic[3];
+    MagneticHostBox previousMagneticBox[3];
     std::vector<double> hostPatch;
     EBFieldGrid* electricGrid = nullptr;
     MagneticHostBox electricBox{};
@@ -720,6 +724,75 @@ bool residentCowanMagnetic(const EBFieldGrid& fields,const double* (&values)[3])
   auto& storage=workspace();
   if (storage.magneticGrid!=&fields) return false;
   for (unsigned a=0;a<3;++a) values[a]=storage.b[a].data();
+  return true;
+}
+
+bool saveCowanLeapfrogMagnetic(EBFieldGrid& fields,const MagneticHostBox& requested) {
+  auto& storage=workspace();
+  storage.leapfrogGrid=nullptr;
+  YeeComponent* components[]={&fields.bx(),&fields.by(),&fields.bz()};
+  std::size_t values[3];
+  std::size_t growth=0;
+  for (unsigned d=0;d<3;++d) {
+    auto& box=storage.previousMagneticBox[d];
+    box=requested;
+    const auto& c=*components[d];
+    const std::size_t dimension[]={c.nx(),c.ny(),c.nz()};
+    for (unsigned a=0;a<3;++a) {
+      box.end[a]=std::min(box.end[a],dimension[a]);
+      box.first[a]=std::min(box.first[a],box.end[a]);
+    }
+    const auto width=box.end[0]-box.first[0];
+    const auto height=box.end[1]-box.first[1];
+    values[d]=width*height*(box.end[2]-box.first[2]);
+    const auto capacity=storage.previousMagnetic[d].capacity();
+    if (values[d]>capacity) growth+=(values[d]-capacity)*sizeof(double);
+  }
+  if (growth>availableDeviceBytes()) return false;
+  for (unsigned d=0;d<3;++d)
+    if (!reserveOptional(storage.previousMagnetic[d],values[d])) return false;
+  for (unsigned d=0;d<3;++d) {
+    if (!values[d]) continue;
+    const auto& box=storage.previousMagneticBox[d];
+    auto& c=*components[d];
+    const auto width=box.end[0]-box.first[0];
+    const auto height=box.end[1]-box.first[1];
+    auto& previous=storage.previousMagnetic[d];
+    auto& host=storage.hostPatch;
+    host.resize(values[d]);
+    if (storage.magneticGrid==&fields) {
+      const Lattice native={storage.b[d].data(),static_cast<std::ptrdiff_t>(c.nx()),
+                              static_cast<std::ptrdiff_t>(c.ny()),static_cast<std::ptrdiff_t>(c.nz())};
+      packMagneticPatch<<<blocks(values[d]),threads>>>(native,box,width,height,values[d],previous.data());
+      checkLaunch("save incoming magnetic half layer for leapfrog");
+      previous.download(host.data(),values[d]);
+    }
+    double* patch=host.data();
+    for (auto k=box.first[2];k<box.end[2];++k)
+      for (auto j=box.first[1];j<box.end[1];++j) {
+        auto* native=c.data()+(k*c.ny()+j)*c.nx()+box.first[0];
+        if (storage.magneticGrid==&fields) std::copy_n(patch,width,native);
+        else std::copy_n(native,width,patch);
+        patch+=width;
+      }
+    if (storage.magneticGrid!=&fields) previous.upload(host.data(),values[d]);
+  }
+  storage.leapfrogGrid=&fields;
+  storage.leapfrogBaseRevision=storage.revision;
+  return true;
+}
+
+bool residentCowanLeapfrogMagnetic(const EBFieldGrid& fields,const double* (&previous)[3],
+                                  MagneticHostBox (&boxes)[3]) {
+  const auto& storage=workspace();
+  auto revision=storage.leapfrogBaseRevision+1;
+  if (!revision) ++revision;
+  if (storage.leapfrogGrid!=&fields || storage.preparedGrid!=&fields ||
+      storage.magneticGrid!=&fields || storage.revision!=revision) return false;
+  for (unsigned d=0;d<3;++d) {
+    previous[d]=storage.previousMagnetic[d].data();
+    boxes[d]=storage.previousMagneticBox[d];
+  }
   return true;
 }
 
