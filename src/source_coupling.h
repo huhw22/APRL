@@ -26,7 +26,7 @@ public:
   void swapLeapfrogMagnetic();
   void beginLeapfrog(EBFieldGrid&, const FieldVector<Double>&,
       const std::vector<RelativisticParticleSI>&,unsigned,unsigned,unsigned,bool,bool,
-      unsigned fringeSteps=0);
+      unsigned fringeSteps=0, bool localMagnetSubsteps=false);
   // Supply the prescribed device after beginLeapfrog enables the forward orbit.
   void configureForwardPlanar(const SIFieldSourceSet&,const BoostFrameTransform&);
   void auditPlanarWork(std::size_t step, const EBGridGeometry& globalGeometry,

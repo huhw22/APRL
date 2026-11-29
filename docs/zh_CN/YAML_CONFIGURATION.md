@@ -317,6 +317,25 @@ sources:
 
 `uniform-dipole` 改用 `length`、`field_T`。首入口取所有磁铁最小物理 `entrance_z`，不依赖 YAML 顺序，也不强制为零。
 
+二极铁可在自身的条目上加端场和粒子微步上限。以下长度以 `units.length: m` 为例。
+
+```yaml
+sources:
+  magnetic_elements:
+    - type: uniform-dipole
+      entrance_z: 0.05
+      length: 0.0024
+      field_T: 0.667
+      polarization_angle_rad: 1.5707963267948966
+      fringe_sigma: 0.0002
+      fringe_relative_cutoff: 1.0e-9
+      max_particle_substep_s: 2.0e-16
+```
+
+`fringe_sigma` 使用输入的实验室长度单位。省略时沿用硬边。指定后，磁铁两侧分别增加有限支撑的高斯形端场，体内的长度和 `field_T` 保留。轴上尾场为 `(1+s) exp(-s)` 乘五次截断函数，其中 `s = d²/(2σ²)`，`d` 为距物理端面的距离。距端面 `σ sqrt(-2 log(fringe_relative_cutoff))` 处场归零，默认截断参数为 `1.0e-9`。离轴场包含与轴上包络导数匹配的纵向分量和二阶横向修正，保持散度为零。它是中平面附近的规定场模型，法向离轴距离应相对端场尺度足够小。加上端场会增大轴上磁场积分，比较弯转角时应计入端场。
+
+`max_particle_substep_s` 可分别给二极铁或四极铁设置，始终以计算系秒填写。粒子在该场步内因果可达的纵向范围与元件作用区相交时才应用上限。多个上限同时适用时取最小值，叠加到原数值子步要求上。Maxwell 场步保持原值。最大可能子步数在启动时按 `mesh.maximum_particle_substeps` 检查。有限距离 LW 虚拟屏可采用数值 `midpoint-converged`，直接累计已提交的子步轨迹。
+
 平面波荡器保留散度相容解析端场思想，同时把无限支撑改为有限：Gaussian 乘五次紧支撑 taper，横向分量由纵向包络推导，使入口和出口均保持 `div(B)=0`。`fringe_relative_cutoff` 是放置紧支撑边缘的原 Gaussian 值，必须在 `(0,1)`；`gaussian_fringe: false` 时作用区与物理区一致。
 
 `characteristic: true` 是 `undulator_resonance` 使用的可选元数据。多个平面波荡器时必须恰好标一个，选择共振预检查和恒定 boost 推荐所用元件。

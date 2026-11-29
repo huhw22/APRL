@@ -298,6 +298,7 @@ namespace aprl
       trajectoryWriter_(), energyLedgerWriter_(), lastEnergyLedgerRecord_(),
       trajectoryRhythmSI_(0.0), nextTrajectorySampleTime_(0.0),
       trajectorySamplesSinceFlush_(0), particleSubsteps_(1),
+      maximumLocalMagnetSubsteps_(1),
       undulatorFringeSubsteps_(0),
       energyLedgerPrescribedWork_(0.0L),
       energyLedgerBoundarySourceWork_(0.0L),
@@ -441,8 +442,9 @@ namespace aprl
         sourceTimeIntegratorName(config_.mesh.sourceTimeIntegrator)+
         (leapfrog
           ? (undulatorFringeSubsteps_ ? "; forward analytic undulator and local Boris fallback"
-             : particleSubsteps_==1 ? "; integer-time E/B gather, half-step momentum, one drift and deposit"
-                                   : "; integer-time self-field gather, prescribed substeps and one chord deposit")
+             : particleSubsteps_>1 || maximumLocalMagnetSubsteps_>1
+               ? "; integer-time self-field gather, prescribed substeps and one chord deposit"
+               : "; integer-time E/B gather, half-step momentum, one drift and deposit")
           : "; midpoint trials and accepted substep replay"));
       if(config_.mesh.oneWaySourceDiagnostic)logRoot(communicator_,"[one-way-source] VALIDATION ONLY: prescribed device forces and real F3/Maxwell current remain active; grid E/B do not act on particles. Passive grid work and equal-opposite controller work are recorded separately after field commit; original closed-system ledger is not a physical conservation gate.");
     }
@@ -733,6 +735,22 @@ namespace aprl
       initializeParticles();
     else
       loadCheckpointGeometry();
+    const Double magnetStepLimit = sources_.minimumPrescribedMagnetSubstepLimit();
+    if (magnetStepLimit > 0.0) {
+      const long double required = std::ceil(
+        static_cast<long double>(globalGeometry_.dt) / magnetStepLimit);
+      if (required > config_.mesh.maximumParticleSubsteps)
+        throw std::runtime_error(
+          "sources.magnetic_elements max_particle_substep_s requires more than "
+          "mesh.maximum_particle_substeps per field step");
+      maximumLocalMagnetSubsteps_ = static_cast<unsigned>(required);
+      std::ostringstream message;
+      message << std::setprecision(17)
+              << "[magnet-substeps] Maxwell step=" << globalGeometry_.dt
+              << " s; smallest per-element limit=" << magnetStepLimit
+              << " s; maximum local count=" << maximumLocalMagnetSubsteps_;
+      logRoot(communicator_, message.str());
+    }
     if (config_.mesh.movingWindow.enabled) initializeMovingWindow();
     if (config_.mesh.conservativeSourceCoupling) {
       auto& mode=config_.mesh.sourceTimeIntegrator;
@@ -751,7 +769,7 @@ namespace aprl
         !config_.trajectory.enabled && config_.detectors.energyPlanes.empty() &&
         !config_.detectors.substepParticlePlanes;
       const bool forwardAnalytic=config_.mesh.forwardAnalyticUndulator;
-      const bool needsSplit=particleSubsteps_>1 || forwardAnalytic;
+      const bool needsSplit=particleSubsteps_>1 || maximumLocalMagnetSubsteps_>1 || forwardAnalytic;
       const bool needsOrdinaryDiagnostics=needsSplit || size_>1;
       if (mode==SourceTimeIntegrator::Auto)
         // Retain the midpoint default on MPI cards unless analytic is requested.
@@ -809,7 +827,9 @@ namespace aprl
           if (needsSplit && !forwardAnalytic) {
             logRoot(communicator_,"[external-split] Known self-field half kicks surround " +
               std::to_string(particleSubsteps_) +
-              " prescribed-field Boris substeps per field step; exact release remainder width");
+              (maximumLocalMagnetSubsteps_>1
+                ? " baseline prescribed-field Boris substeps with local magnet refinement"
+                : " prescribed-field Boris substeps per field step; exact release remainder width"));
           }
         }
       }
@@ -1577,7 +1597,8 @@ namespace aprl
           else
             RelativisticBorisPusher::pushFromGridAndPrescribedLabSubcycled(
               particle, *fields_, localOriginBox_, sources_, frame_,
-              timeBoxSI_, globalGeometry_.dt, particleSubsteps_);
+              timeBoxSI_, globalGeometry_.dt, sources_.prescribedMagnetSubsteps(
+                start, timeBoxSI_, globalGeometry_.dt, frame_, particleSubsteps_));
           bool local = true;
           for (unsigned int axis = 0; axis < 3; ++axis)
             {
@@ -1658,12 +1679,14 @@ namespace aprl
       static_cast<long double>(globalGeometry_.ny);
     if (!detectorConfig_.fieldPlanes.empty() || !detectorConfig_.energyPlanes.empty())
       modeled += planePoints * fieldPointBytes;
+    const unsigned maximumParticleTraceSubsteps =
+      std::max({particleSubsteps_, maximumLocalMagnetSubsteps_, undulatorFringeSubsteps_});
     if (config_.energyLedger.enabled)
       modeled += static_cast<long double>(ParticleWorkspace::PreparationBatchCapacity) *
-        particleSubsteps_ * sizeof(ParticleEnergyTrace::Segment);
+        maximumParticleTraceSubsteps * sizeof(ParticleEnergyTrace::Segment);
     if (!detectorConfig_.energyPlanes.empty())
       modeled += static_cast<long double>(ParticleWorkspace::PreparationBatchCapacity) *
-        particleSubsteps_ * detectorConfig_.energyPlanes.size() * sizeof(EnergyPlaneCrossing);
+        maximumParticleTraceSubsteps * detectorConfig_.energyPlanes.size() * sizeof(EnergyPlaneCrossing);
     if (rank_ == 0)
       for (const auto& plane : detectorConfig_.energyPlanes)
         modeled += static_cast<long double>(plane.bufferSamples) * 1024.L;

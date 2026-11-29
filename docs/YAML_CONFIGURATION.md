@@ -678,6 +678,25 @@ first entrance is the minimum physical `entrance_z` across them, independent of
 YAML ordering. It shares the laboratory coordinate system with
 `beam.reference.initial_center_z`; it is not forced to zero.
 
+`uniform-dipole` can take a positive `fringe_sigma` in the configured
+laboratory length unit. The compact Gaussian-shaped tails extend from each
+physical face by `fringe_sigma * sqrt(-2 log(fringe_relative_cutoff))`. The
+cutoff defaults to `1e-9`. On the midplane the tail uses `(1+s) exp(-s)`
+with `s=d²/(2σ²)` and a quintic taper. The off-plane field includes the
+longitudinal component and second-order transverse correction required for
+zero divergence. This field model is intended for offsets small relative to
+the fringe scale. The plateau length and `field_T` are unchanged, and the
+tails increase the integrated midplane field. Omit `fringe_sigma` for the
+original hard edge.
+
+`uniform-dipole` and `quadrupole` each accept `max_particle_substep_s`, a
+positive limit in computational-frame seconds. It applies to a particle
+step when its longitudinal light cone intersects the element's interaction
+range. Use the smallest applicable limit if a step can reach several
+elements. The Maxwell step stays fixed, and the startup check enforces
+`mesh.maximum_particle_substeps`. A finite-distance LW screen can consume
+the committed numerical `midpoint-converged` substeps.
+
 A planar undulator keeps the legacy divergence-compatible analytical end-field
 idea, but fixes its ambiguous infinite support. The Gaussian is multiplied by
 a quintic compact-support taper; the transverse component is derived from the

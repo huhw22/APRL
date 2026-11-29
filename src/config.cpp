@@ -246,7 +246,8 @@ namespace aprl
                     "strength_parameter", "period", "periods",
                     "gaussian_fringe", "fringe_relative_cutoff", "length",
                     "field_T", "characteristic", "gradient_T_per_m",
-                    "end_ramp_periods", "phase_rad"
+                    "end_ramp_periods", "phase_rad", "fringe_sigma",
+                    "max_particle_substep_s"
                   });
                 }
             }
@@ -1697,7 +1698,6 @@ namespace aprl
                 if (node["phase_rad"])
                   magnet.undulatorPhase = finiteDouble(node["phase_rad"],
                     "undulator phase");
-                magnet.prepare();
               }
             else if (type == "uniform-dipole")
               {
@@ -1709,7 +1709,6 @@ namespace aprl
                   required(node, "field_T"), "dipole field");
                 magnet.polarizationAngle = angle;
                 magnet.gaussianFringe = false;
-                magnet.prepare();
               }
             else if (type == "quadrupole")
               {
@@ -1721,11 +1720,32 @@ namespace aprl
                   required(node, "gradient_T_per_m"), "quadrupole gradient");
                 magnet.polarizationAngle = angle;
                 magnet.gaussianFringe = false;
-                magnet.prepare();
               }
             else
               throw configError(node["type"],
                 "unsupported magnetic element type");
+
+            if (const auto sigma = node["fringe_sigma"])
+              {
+                if (magnet.type != SIMagnetType::UniformDipole)
+                  throw configError(sigma, "fringe_sigma applies to uniform-dipole");
+                magnet.dipoleFringeSigma = finiteDouble(sigma, "dipole fringe_sigma") *
+                  result.inputUnits.length;
+                if (!(magnet.dipoleFringeSigma > 0.0) || !std::isfinite(magnet.dipoleFringeSigma))
+                  throw configError(sigma, "dipole fringe_sigma must be a positive length");
+                if (node["fringe_relative_cutoff"])
+                  magnet.fringeRelativeCutoff = finiteDouble(node["fringe_relative_cutoff"],
+                    "dipole fringe relative cutoff");
+              }
+            if (const auto substep = node["max_particle_substep_s"])
+              {
+                if (magnet.type == SIMagnetType::PlanarUndulator)
+                  throw configError(substep, "max_particle_substep_s applies to dipoles and quadrupoles");
+                magnet.maxParticleSubstepS = finiteDouble(substep, "max_particle_substep_s");
+                if (!(magnet.maxParticleSubstepS > 0.0))
+                  throw configError(substep, "max_particle_substep_s must be positive");
+              }
+            magnet.prepare();
             result.magnets.push_back(magnet);
             BeamlineElementExtent extent;
             extent.role = BeamlineElementRole::MagneticDevice;

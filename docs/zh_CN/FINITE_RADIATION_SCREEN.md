@@ -8,6 +8,8 @@
 
 在普通 APRL 配置的顶层添加下面一段，即可使用正常的 `aprl run.yaml` 入口。这个例子对应 35.24 cm 的 5×5 屏，像素中心覆盖正负 55 µm。到达时间以实验室绝对秒计；请根据本工况的入射时钟、飞行时间和脉冲长度设置时窗。
 
+有限距离 LW 屏可以与数值 Boris 的 `midpoint-converged` 配合使用。`forward-analytic` 的整场步轨道当前只接入普通网格场屏与粒子过面屏。要从解析轨道驱动 LW 屏，需要在被接受的轨道内按辐射精度取样，保留场步内的动量变化和到达时钟。
+
 ```yaml
 radiation_screen:
   output_file: radiation.h5

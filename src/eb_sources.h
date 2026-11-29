@@ -103,9 +103,8 @@ namespace aprl
     Quadrupole
   };
 
-  /* Static laboratory-frame magnetic elements.  A planar undulator includes
-   * divergence-compatible Gaussian end fields; a dipole is a compact hard-
-   * edge element. */
+  /* Static laboratory-frame magnetic elements. A dipole can have either
+   * hard edges or compact Gaussian-shaped ends. */
   class SIMagneticElement
   {
   public:
@@ -119,6 +118,8 @@ namespace aprl
     Double polarizationAngle;   /* rad from +x */
     bool gaussianFringe;
     Double fringeRelativeCutoff; /* raw Gaussian at compact-support edge */
+    Double dipoleFringeSigma; /* m; zero selects the hard-edge model */
+    Double maxParticleSubstepS; /* computational-frame s; zero uses default */
     Double quadrupoleGradient; /* T/m; dBy/dx in the rotated local axes */
     Double endRampPeriods; /* internal vector-potential ramp; zero preserves legacy */
     Double undulatorPhase; /* rad; nonzero requires compact internal end ramps */
@@ -171,6 +172,11 @@ namespace aprl
     std::size_t prescribedLabMagnetCount() const;
     const SIMagneticElement* solePrescribedDipole() const;
     const SIMagneticElement* solePrescribedPlanarUndulator() const;
+    Double minimumPrescribedMagnetSubstepLimit() const;
+    unsigned prescribedMagnetSubsteps(const FieldVector<Double>& positionBox,
+                                      Double timeBox, Double dt,
+                                      const BoostFrameTransform& frame,
+                                      unsigned minimum) const;
 
     void sampleMaxwellIncidentLab(
         const FieldVector<Double>& positionLab,
@@ -202,6 +208,7 @@ namespace aprl
     std::vector<SIWaveSource> maxwellIncidentWaves_;
     std::vector<SIWaveSource> prescribedLabWaves_;
     std::vector<SIMagneticElement> prescribedLabMagnets_;
+    Double minimumMagnetSubstepLimit_ = 0.0;
   };
 
 }

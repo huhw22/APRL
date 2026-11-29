@@ -281,6 +281,7 @@ namespace aprl
     : type(SIMagnetType::PlanarUndulator), center(0.0), length(0.0),
       period(0.0), peakMagneticField(0.0), polarizationAngle(0.0),
       gaussianFringe(true), fringeRelativeCutoff(1.0e-9),
+      dipoleFringeSigma(0.0), maxParticleSubstepS(0.0),
       quadrupoleGradient(0.0), endRampPeriods(0.0), undulatorPhase(0.0),
       waveNumber_(0.0), fringeExtent_(0.0), cosineAngle_(1.0),
       sineAngle_(0.0), prepared_(false)
@@ -321,6 +322,15 @@ namespace aprl
         "Undulator fringe_relative_cutoff must be in (0,1)");
     if (type == SIMagnetType::UniformDipole && !(length > 0.0))
       throw std::invalid_argument("Dipole length must be positive");
+    if (!std::isfinite(dipoleFringeSigma) || dipoleFringeSigma < 0.0 ||
+        (dipoleFringeSigma > 0.0 && type != SIMagnetType::UniformDipole))
+      throw std::invalid_argument("fringe_sigma is a positive dipole length");
+    if (dipoleFringeSigma > 0.0 &&
+        (!(fringeRelativeCutoff > 0.0) || !(fringeRelativeCutoff < 1.0)))
+      throw std::invalid_argument("Dipole fringe_relative_cutoff must be in (0,1)");
+    if (!std::isfinite(maxParticleSubstepS) || maxParticleSubstepS < 0.0 ||
+        (maxParticleSubstepS > 0.0 && type == SIMagnetType::PlanarUndulator))
+      throw std::invalid_argument("max_particle_substep_s is positive and applies to dipoles and quadrupoles");
     if (type == SIMagnetType::Quadrupole &&
         (!(length > 0.0) || !std::isfinite(quadrupoleGradient)))
       throw std::invalid_argument("Quadrupole length/gradient is invalid");
@@ -340,6 +350,13 @@ namespace aprl
     fringeExtent_ = type == SIMagnetType::PlanarUndulator && gaussianFringe
       ? std::sqrt(-2.0 * std::log(fringeRelativeCutoff)) / waveNumber_
       : 0.0;
+    if (dipoleFringeSigma > 0.0) {
+      fringeExtent_ = dipoleFringeSigma * std::sqrt(-2.0 * std::log(fringeRelativeCutoff));
+      const Double exit = center[2] + length;
+      if (!(center[2] - fringeExtent_ < center[2] && exit + fringeExtent_ > exit) ||
+          !std::isfinite(center[2] - fringeExtent_) || !std::isfinite(exit + fringeExtent_))
+        throw std::invalid_argument("Dipole fringe extent is outside the representable beamline geometry");
+    }
     cosineAngle_ = std::cos(polarizationAngle);
     sineAngle_ = std::sin(polarizationAngle);
     prepared_ = true;
@@ -375,6 +392,35 @@ namespace aprl
           {
             fields.magnetic[0] = peakMagneticField * cosineAngle_;
             fields.magnetic[1] = peakMagneticField * sineAngle_;
+          }
+        else if (fringeExtent_ > 0.0)
+          {
+            const Double distance = z < 0.0 ? -z : z - length;
+            if (distance >= fringeExtent_)
+              return;
+            const Double t = distance / dipoleFringeSigma;
+            const Double s = 0.5 * t * t;
+            const Double gaussian = std::exp(-s);
+            const Double flatGaussian = (1.0 + s) * gaussian;
+            const Double flatFirst = -t * s * gaussian;
+            const Double flatSecond = s * (2.0 * s - 3.0) * gaussian;
+            const Double r = distance / fringeExtent_;
+            const Double remaining = 1.0 - r;
+            const Double ratio = dipoleFringeSigma / fringeExtent_;
+            const Double taper = remaining * remaining * remaining * (1.0 + r * (3.0 + 6.0 * r));
+            const Double taperFirst = -30.0 * r * r * remaining * remaining * ratio;
+            const Double taperSecond = -60.0 * r * remaining * (1.0 - 2.0 * r) * ratio * ratio;
+            const Double shape = flatGaussian * taper;
+            const Double first = flatFirst * taper + flatGaussian * taperFirst;
+            const Double second = flatSecond * taper + 2.0 * flatFirst * taperFirst +
+                                  flatGaussian * taperSecond;
+            const Double n = (relative[0] * cosineAngle_ + relative[1] * sineAngle_) / dipoleFringeSigma;
+            // B_n = B0 (b - n_lab^2 b''/2), B_z = B0 n_lab b'. Their
+            // divergence cancels exactly. Derivatives above are scaled by sigma.
+            const Double transverse = peakMagneticField * (shape - 0.5 * n * n * second);
+            fields.magnetic[0] = transverse * cosineAngle_;
+            fields.magnetic[1] = transverse * sineAngle_;
+            fields.magnetic[2] = peakMagneticField * n * (z < 0.0 ? -first : first);
           }
         return;
       }
@@ -440,6 +486,9 @@ namespace aprl
     SIMagneticElement prepared(source);
     prepared.prepare();
     prescribedLabMagnets_.push_back(prepared);
+    const Double limit = prepared.maxParticleSubstepS;
+    if (limit > 0.0 && (minimumMagnetSubstepLimit_ == 0.0 || limit < minimumMagnetSubstepLimit_))
+      minimumMagnetSubstepLimit_ = limit;
   }
 
   std::size_t SIFieldSourceSet::maxwellIncidentWaveCount() const
@@ -471,6 +520,44 @@ namespace aprl
         prescribedLabMagnets_[0].type==SIMagnetType::PlanarUndulator)
       return &prescribedLabMagnets_[0];
     return nullptr;
+  }
+
+  Double SIFieldSourceSet::minimumPrescribedMagnetSubstepLimit() const
+  {
+    return minimumMagnetSubstepLimit_;
+  }
+
+  unsigned SIFieldSourceSet::prescribedMagnetSubsteps(
+      const FieldVector<Double>& positionBox, Double timeBox, Double dt,
+      const BoostFrameTransform& frame, unsigned minimum) const
+  {
+    minimum = std::max(1u, minimum);
+    const long double baseline = static_cast<long double>(dt) / minimum;
+    if (minimumMagnetSubstepLimit_ == 0.0 || baseline <= minimumMagnetSubstepLimit_)
+      return minimum;
+
+    // Transform the two longitudinal light rays bounding any relativistic
+    // trajectory over this computational time interval.
+    const Double fastDoppler = frame.gamma() + std::abs(frame.gammaBeta());
+    const Double forward = frame.beta() >= 0.0 ? fastDoppler : 1.0 / fastDoppler;
+    const Double backward = frame.beta() >= 0.0 ? 1.0 / fastDoppler : fastDoppler;
+    const Double zLab = frame.labZFromBoxZT(positionBox[2], timeBox);
+    const Double lightTravel = frame.c0() * dt;
+    const Double infinity = std::numeric_limits<Double>::infinity();
+    const Double lower = std::nextafter(std::fma(-backward, lightTravel, zLab), -infinity);
+    const Double upper = std::nextafter(std::fma(forward, lightTravel, zLab), infinity);
+    long double limit = baseline;
+    for (const auto& magnet : prescribedLabMagnets_)
+      if (magnet.maxParticleSubstepS > 0.0 && magnet.maxParticleSubstepS < limit &&
+          lower <= magnet.interactionExitLab() && upper >= magnet.interactionEntranceLab())
+        limit = magnet.maxParticleSubstepS;
+
+    if (limit == baseline)
+      return minimum;
+    const long double count = std::ceil(static_cast<long double>(dt) / limit);
+    if (!(count <= std::numeric_limits<unsigned>::max()))
+      throw std::overflow_error("Prescribed magnet particle substep count is too large");
+    return std::max(minimum, static_cast<unsigned>(count));
   }
 
   void SIFieldSourceSet::sampleMaxwellIncidentLab(

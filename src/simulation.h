@@ -135,8 +135,16 @@ namespace aprl
         const FieldVector<Double>& fullEnd) const;
     void pushParticle(RelativisticParticleSI& p,Double time,Double dt,
         Double* prescribed,BorisWork* work,ParticleSubstepObserver* observer) {
-      if(sourceCoupling_)sourceCoupling_->push(p,sources_,frame_,time,dt,particleSubsteps_,prescribed,work,observer);
-      else RelativisticBorisPusher::pushFromGridAndPrescribedLabSubcycled(p,*fields_,localOriginBox_,sources_,frame_,time,dt,particleSubsteps_,prescribed,config_.mesh.selfFieldFeedback,work,observer);
+      if (sourceCoupling_) {
+        sourceCoupling_->push(p, sources_, frame_, time, dt, particleSubsteps_,
+                             prescribed, work, observer);
+      } else {
+        const auto steps = sources_.prescribedMagnetSubsteps(
+          p.position, time, dt, frame_, particleSubsteps_);
+        RelativisticBorisPusher::pushFromGridAndPrescribedLabSubcycled(
+          p, *fields_, localOriginBox_, sources_, frame_, time, dt, steps,
+          prescribed, config_.mesh.selfFieldFeedback, work, observer);
+      }
     }
     void reportParticleBoundaryLosses() const;
     bool synchronizedStopRequested();
@@ -195,6 +203,7 @@ namespace aprl
     Double nextTrajectorySampleTime_;
     unsigned int trajectorySamplesSinceFlush_;
     unsigned int particleSubsteps_;
+    unsigned int maximumLocalMagnetSubsteps_;
     unsigned int undulatorFringeSubsteps_;
     long double energyLedgerPreviousPower_[6];
     long double energyLedgerOutwardEnergy_[6];

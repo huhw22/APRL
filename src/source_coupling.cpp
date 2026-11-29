@@ -32,7 +32,8 @@ struct ConservativeSourceCoupling::Impl {
  bool leapfrogDiagnostic=false;
  unsigned splitSteps=1;
  unsigned fringeSteps=0;
- bool splitExternal() const { return splitSteps>1 || fringeSteps>0; }
+ bool localMagnetSubsteps=false;
+ bool splitExternal() const { return splitSteps>1 || fringeSteps>0 || localMagnetSubsteps; }
  prescribed_orbit::BoostedPlanarUndulator forwardPlanar;
  unsigned long long forwardAccepted=0,forwardFringe=0,forwardOther=0;
  void reportForwardPlanar(std::size_t step,bool final) const {
@@ -166,7 +167,8 @@ void ConservativeSourceCoupling::swapLeapfrogMagnetic() {
 
 void ConservativeSourceCoupling::beginLeapfrog(EBFieldGrid& fields,const Vec& origin,
     const std::vector<RelativisticParticleSI>& particles,unsigned cx,unsigned cy,
-    unsigned splitSteps,bool ledger,bool diagnostic,unsigned fringeSteps) {
+    unsigned splitSteps,bool ledger,bool diagnostic,unsigned fringeSteps,
+    bool localMagnetSubsteps) {
  auto& s=*impl_;
  s.fields=&fields;
  s.origin=origin;
@@ -175,6 +177,7 @@ void ConservativeSourceCoupling::beginLeapfrog(EBFieldGrid& fields,const Vec& or
  s.leapfrogDiagnostic=diagnostic;
  s.splitSteps=splitSteps;
  s.fringeSteps=fringeSteps;
+ s.localMagnetSubsteps=localMagnetSubsteps;
  s.forwardPlanar={};
  // Preserve the native B half-level for Ampere and all field diagnostics.
  // The arithmetic center is the split Faraday value in the interior.
@@ -271,7 +274,9 @@ void ConservativeSourceCoupling::pushSplitLeapfrog(RelativisticParticleSI& p,
    }
    const Double substepRatio=dt/fieldDt*fullStepCount;
    const Double roundoff=16.*std::numeric_limits<Double>::epsilon()*fullStepCount;
-   const auto count=static_cast<unsigned>(std::max(1.,std::ceil(substepRatio-roundoff)));
+   auto count=static_cast<unsigned>(std::max(1.,std::ceil(substepRatio-roundoff)));
+   if (s.localMagnetSubsteps)
+     count=sources.prescribedMagnetSubsteps(p.position,time,dt,frame,count);
    const Double h=dt/count;
    for(unsigned step=0;step<count;++step) {
      RelativisticBorisPusher::pushPosition(p.position,p.properVelocity,.5*h);
@@ -409,7 +414,7 @@ RelativisticParticleSI ConservativeSourceCoupling::leapfrogSynchronizedParticle(
 
 void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt,unsigned steps,Double* prescribed,BorisWork* work,ParticleSubstepObserver* observer){auto& s=*impl_;
  if(s.leapfrog) {
-   if(steps>1 || s.fringeSteps) {
+   if(s.splitExternal()) {
      if(prescribed || work || observer) throw std::logic_error("External split prototype requires ordinary diagnostics");
      pushSplitLeapfrog(p,sources,frame,time,dt);
      return;
@@ -418,7 +423,8 @@ void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSou
  }
  auto& q=s.slot(p);
  if(s.replay){
-   if(s.fringeSteps) steps=static_cast<unsigned>(q.works.size());
+   if(s.fringeSteps || sources.minimumPrescribedMagnetSubstepLimit()>0.)
+     steps=static_cast<unsigned>(q.works.size());
    if(!q.seen||!steps||q.time!=time||q.dt!=dt||q.states.size()!=steps+1)
      throw std::logic_error("Missing converged particle replay");
    for(unsigned a=0;a<3;++a)
@@ -453,6 +459,8 @@ void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSou
       steps=static_cast<unsigned>(std::max(1.,std::ceil(dt/fieldDt*fullSteps-roundoff)));
       q.forwardRoute=fringe ? Impl::ForwardRoute::FringeBoris : Impl::ForwardRoute::OtherBoris;
     }
+  } else {
+    steps=sources.prescribedMagnetSubsteps(p.position,time,dt,frame,steps);
   }
   const Double h=dt/steps;
   q.works.clear(); q.works.reserve(steps);
