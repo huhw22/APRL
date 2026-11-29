@@ -738,10 +738,11 @@ namespace aprl
       oneWaySourceDiagnostic(false),
 #ifdef APRL_INTERNAL_REFERENCE_ALGORITHMS
       conservativeSourceCoupling(false),
+      sourceTimeIntegrator(SourceTimeIntegrator::MidpointConverged),
 #else
       conservativeSourceCoupling(true),
+      sourceTimeIntegrator(SourceTimeIntegrator::Auto),
 #endif
-      sourceTimeIntegrator(SourceTimeIntegrator::MidpointConverged),
       forwardAnalyticUndulator(false),
       longitudinalQuintic(false),
       longitudinalNotch(false),
@@ -1121,9 +1122,6 @@ namespace aprl
         result.mesh.longitudinalBinomial3 = shape == "linear-binomial3";
       }
 #endif
-    // Explicitly selected legacy cards retain their original stopping policy.
-    if (mesh["particle_coupling"] && result.mesh.conservativeSourceCoupling)
-      result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::MidpointConverged;
     if (const YAML::Node selector = mesh["source_time_integrator"])
       {
         const auto name = selector.as<std::string>();
@@ -1147,11 +1145,6 @@ namespace aprl
         if (name != "boris" && name != "forward-analytic")
           throw configError(selector, "mesh.undulator_particle_pusher must be boris or forward-analytic");
         result.mesh.forwardAnalyticUndulator = name == "forward-analytic";
-        // An explicitly requested new pusher may select its compatible
-        // integrator automatically. Old cards retain the original midpoint.
-        if (result.mesh.forwardAnalyticUndulator && !mesh["source_time_integrator"] &&
-            !mesh["particle_coupling"])
-          result.mesh.sourceTimeIntegrator = SourceTimeIntegrator::Auto;
         if (result.mesh.forwardAnalyticUndulator &&
             (!result.mesh.conservativeSourceCoupling ||
              (result.mesh.sourceTimeIntegrator != SourceTimeIntegrator::StaggeredBoris &&
@@ -1710,6 +1703,9 @@ namespace aprl
                   required(node, "field_T"), "dipole field");
                 magnet.polarizationAngle = angle;
                 magnet.gaussianFringe = false;
+                if (node["fringe_relative_cutoff"])
+                  magnet.fringeRelativeCutoff = finiteDouble(node["fringe_relative_cutoff"],
+                    "dipole fringe relative cutoff");
               }
             else if (type == "quadrupole")
               {
@@ -1734,9 +1730,6 @@ namespace aprl
                   result.inputUnits.length;
                 if (!(magnet.dipoleFringeSigma > 0.0) || !std::isfinite(magnet.dipoleFringeSigma))
                   throw configError(sigma, "dipole fringe_sigma must be a positive length");
-                if (node["fringe_relative_cutoff"])
-                  magnet.fringeRelativeCutoff = finiteDouble(node["fringe_relative_cutoff"],
-                    "dipole fringe relative cutoff");
               }
             if (const auto substep = node["max_particle_substep_s"])
               {

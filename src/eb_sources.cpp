@@ -283,8 +283,8 @@ namespace aprl
       gaussianFringe(true), fringeRelativeCutoff(1.0e-9),
       dipoleFringeSigma(0.0), maxParticleSubstepS(0.0),
       quadrupoleGradient(0.0), endRampPeriods(0.0), undulatorPhase(0.0),
-      waveNumber_(0.0), fringeExtent_(0.0), cosineAngle_(1.0),
-      sineAngle_(0.0), prepared_(false)
+      waveNumber_(0.0), fringeExtent_(0.0), resolvedDipoleFringeSigma_(0.0),
+      cosineAngle_(1.0), sineAngle_(0.0), prepared_(false)
   {}
 
   SIMagneticElement SIMagneticElement::planarUndulatorFromK(
@@ -325,7 +325,7 @@ namespace aprl
     if (!std::isfinite(dipoleFringeSigma) || dipoleFringeSigma < 0.0 ||
         (dipoleFringeSigma > 0.0 && type != SIMagnetType::UniformDipole))
       throw std::invalid_argument("fringe_sigma is a positive dipole length");
-    if (dipoleFringeSigma > 0.0 &&
+    if (type == SIMagnetType::UniformDipole &&
         (!(fringeRelativeCutoff > 0.0) || !(fringeRelativeCutoff < 1.0)))
       throw std::invalid_argument("Dipole fringe_relative_cutoff must be in (0,1)");
     if (!std::isfinite(maxParticleSubstepS) || maxParticleSubstepS < 0.0 ||
@@ -350,8 +350,11 @@ namespace aprl
     fringeExtent_ = type == SIMagnetType::PlanarUndulator && gaussianFringe
       ? std::sqrt(-2.0 * std::log(fringeRelativeCutoff)) / waveNumber_
       : 0.0;
-    if (dipoleFringeSigma > 0.0) {
-      fringeExtent_ = dipoleFringeSigma * std::sqrt(-2.0 * std::log(fringeRelativeCutoff));
+    if (type == SIMagnetType::UniformDipole) {
+      resolvedDipoleFringeSigma_ = dipoleFringeSigma > 0.0
+        ? dipoleFringeSigma : length / 12.0;
+      fringeExtent_ = resolvedDipoleFringeSigma_ *
+        std::sqrt(-2.0 * std::log(fringeRelativeCutoff));
       const Double exit = center[2] + length;
       if (!(center[2] - fringeExtent_ < center[2] && exit + fringeExtent_ > exit) ||
           !std::isfinite(center[2] - fringeExtent_) || !std::isfinite(exit + fringeExtent_))
@@ -393,12 +396,12 @@ namespace aprl
             fields.magnetic[0] = peakMagneticField * cosineAngle_;
             fields.magnetic[1] = peakMagneticField * sineAngle_;
           }
-        else if (fringeExtent_ > 0.0)
+        else
           {
             const Double distance = z < 0.0 ? -z : z - length;
             if (distance >= fringeExtent_)
               return;
-            const Double t = distance / dipoleFringeSigma;
+            const Double t = distance / resolvedDipoleFringeSigma_;
             const Double s = 0.5 * t * t;
             const Double gaussian = std::exp(-s);
             const Double flatGaussian = (1.0 + s) * gaussian;
@@ -406,7 +409,7 @@ namespace aprl
             const Double flatSecond = s * (2.0 * s - 3.0) * gaussian;
             const Double r = distance / fringeExtent_;
             const Double remaining = 1.0 - r;
-            const Double ratio = dipoleFringeSigma / fringeExtent_;
+            const Double ratio = resolvedDipoleFringeSigma_ / fringeExtent_;
             const Double taper = remaining * remaining * remaining * (1.0 + r * (3.0 + 6.0 * r));
             const Double taperFirst = -30.0 * r * r * remaining * remaining * ratio;
             const Double taperSecond = -60.0 * r * remaining * (1.0 - 2.0 * r) * ratio * ratio;
@@ -414,7 +417,8 @@ namespace aprl
             const Double first = flatFirst * taper + flatGaussian * taperFirst;
             const Double second = flatSecond * taper + 2.0 * flatFirst * taperFirst +
                                   flatGaussian * taperSecond;
-            const Double n = (relative[0] * cosineAngle_ + relative[1] * sineAngle_) / dipoleFringeSigma;
+            const Double n = (relative[0] * cosineAngle_ + relative[1] * sineAngle_) /
+                             resolvedDipoleFringeSigma_;
             // B_n = B0 (b - n_lab^2 b''/2), B_z = B0 n_lab b'. Their
             // divergence cancels exactly. Derivatives above are scaled by sigma.
             const Double transverse = peakMagneticField * (shape - 0.5 * n * n * second);

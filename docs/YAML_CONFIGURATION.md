@@ -243,10 +243,11 @@ the Maxwell Nyquist frequency, resolve intra-step radiation current, or permit
 a coarser radiation grid. The value `1` in the reference examples is only for
 smoke testing. See `docs/PARTICLE_SUBCYCLING.md` for the numerical contract.
 
-`mesh.source_time_integrator` defaults to `midpoint-converged` for old cards,
-including those with no integrator or legacy coupling selector. Use explicit
-`auto` to prefer staggered Boris in eligible cases. A card explicitly selecting
-`forward-analytic` with neither selector also uses `auto`.
+`mesh.source_time_integrator` defaults to `auto`, including on cards with the
+legacy `particle_coupling: conservative-source` selector. It prefers staggered
+Boris for eligible single- and multi-rank cases and uses `midpoint-converged`
+where the shape or diagnostics require midpoint. Select a midpoint mode
+explicitly to pin the integrator.
 
 `mesh.undulator_particle_pusher` defaults to `boris`. Select
 `forward-analytic` with `staggered-boris` for a single prescribed planar
@@ -270,8 +271,6 @@ microstep limit. Grid fields, current deposition and ordinary particle-plane
 diagnostics advance on the field step. CPU staggered Boris can use multiple
 MPI ranks with native field and ordinary particle screens. A particle carries
 its momentum time level and any deferred half-kick duration across slabs.
-An existing multi-rank `auto` card without `forward-analytic`
-retains the converged midpoint mode.
 
 The `forward-analytic` option also accepts `midpoint-two` with one or
 multiple MPI ranks.
@@ -678,16 +677,17 @@ first entrance is the minimum physical `entrance_z` across them, independent of
 YAML ordering. It shares the laboratory coordinate system with
 `beam.reference.initial_center_z`; it is not forced to zero.
 
-`uniform-dipole` can take a positive `fringe_sigma` in the configured
-laboratory length unit. The compact Gaussian-shaped tails extend from each
+`uniform-dipole` uses Gaussian-shaped fringes with `fringe_sigma` defaulting
+to `length / 12`. Supply a positive `fringe_sigma` in the configured laboratory
+length unit to set it explicitly. The compact tails extend from each
 physical face by `fringe_sigma * sqrt(-2 log(fringe_relative_cutoff))`. The
 cutoff defaults to `1e-9`. On the midplane the tail uses `(1+s) exp(-s)`
 with `s=d²/(2σ²)` and a quintic taper. The off-plane field includes the
 longitudinal component and second-order transverse correction required for
 zero divergence. This field model is intended for offsets small relative to
 the fringe scale. The plateau length and `field_T` are unchanged, and the
-tails increase the integrated midplane field. Omit `fringe_sigma` for the
-original hard edge.
+tails increase the integrated midplane field. Include their extent when
+placing neighboring magnets and detector reference intervals.
 
 `uniform-dipole` and `quadrupole` each accept `max_particle_substep_s`, a
 positive limit in computational-frame seconds. It applies to a particle

@@ -118,7 +118,7 @@ namespace aprl
     Double polarizationAngle;   /* rad from +x */
     bool gaussianFringe;
     Double fringeRelativeCutoff; /* raw Gaussian at compact-support edge */
-    Double dipoleFringeSigma; /* m; zero selects the hard-edge model */
+    Double dipoleFringeSigma; /* m; zero selects length/12 */
     Double maxParticleSubstepS; /* computational-frame s; zero uses default */
     Double quadrupoleGradient; /* T/m; dBy/dx in the rotated local axes */
     Double endRampPeriods; /* internal vector-potential ramp; zero preserves legacy */
@@ -143,6 +143,7 @@ namespace aprl
   private:
     Double waveNumber_;
     Double fringeExtent_;
+    Double resolvedDipoleFringeSigma_;
     Double cosineAngle_;
     Double sineAngle_;
     bool prepared_;

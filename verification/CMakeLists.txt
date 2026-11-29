@@ -375,7 +375,8 @@ foreach(pair "three-point|linear-binomial3" "momentum-matching|quintic-compensat
       "-DCHECKER=$<TARGET_FILE:aprl_output_checks>"
       "-DCARD=${APRL_VERIFY_CARDS}/release-algorithm.yaml.in" "-DVERSION=${PROJECT_VERSION}"
       "-DWORK=${APRL_VERIFY_WORK}/algorithm-${name}" "-DSHAPE=${shape}"
-      -DLEGACY_COUPLING=ON -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
+      -DLEGACY_COUPLING=ON -DSOURCE_TIME_INTEGRATOR=midpoint-converged
+      -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_release_algorithm.cmake")
   aprl_required_mpi_test(required.algorithms.${name}-mpi2
     ${CMAKE_COMMAND} "-DAPRL=$<TARGET_FILE:aprl>"
@@ -384,7 +385,8 @@ foreach(pair "three-point|linear-binomial3" "momentum-matching|quintic-compensat
       "-DCARD=${APRL_VERIFY_CARDS}/release-algorithm.yaml.in" "-DVERSION=${PROJECT_VERSION}"
       "-DWORK=${APRL_VERIFY_WORK}/algorithm-${name}-mpi2" "-DSHAPE=${shape}"
       "-DRANKS=2" "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
-      -DLEGACY_COUPLING=ON -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
+      -DLEGACY_COUPLING=ON -DSOURCE_TIME_INTEGRATOR=midpoint-converged
+      -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
       -P "${CMAKE_CURRENT_SOURCE_DIR}/check_release_algorithm.cmake")
   aprl_required_mpi_test(required.algorithms.${name}-compare
     $<TARGET_FILE:aprl_output_checks> compare-particles
@@ -401,7 +403,13 @@ set(APRL_TIME_INTEGRATOR_TEST
 set(APRL_TIME_INTEGRATOR_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/check_release_algorithm.cmake")
 aprl_required_test(required.algorithms.omitted-coupling ${APRL_TIME_INTEGRATOR_TEST}
   "-DWORK=${APRL_VERIFY_WORK}/algorithm-omitted-coupling" -DSHAPE=linear-binomial3
-  -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
+  -DRESOLVED_SOURCE_TIME_INTEGRATOR=staggered-boris -DEXPECT_ACTIVE_ITERATIONS=0
+  -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
+aprl_required_mpi_test(required.algorithms.staggered-default-mpi ${APRL_TIME_INTEGRATOR_TEST}
+  "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-default-mpi" -DSHAPE=linear-binomial3
+  "-DRANKS=2" "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+  -DLEGACY_COUPLING=ON -DDISABLE_LEDGER=ON
+  -DRESOLVED_SOURCE_TIME_INTEGRATOR=staggered-boris -DEXPECT_ACTIVE_ITERATIONS=0
   -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
 aprl_required_test(required.algorithms.staggered-auto ${APRL_TIME_INTEGRATOR_TEST}
   "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-auto" -DSHAPE=linear-binomial3
@@ -414,7 +422,7 @@ aprl_required_test(required.algorithms.midpoint-two ${APRL_TIME_INTEGRATOR_TEST}
 aprl_required_mpi_test(required.algorithms.staggered-fallback ${APRL_TIME_INTEGRATOR_TEST}
   "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-fallback" -DSHAPE=linear-binomial3
   "-DRANKS=2" "-DMPIEXEC=${MPIEXEC_EXECUTABLE}" "-DMPI_FLAG=${MPIEXEC_NUMPROC_FLAG}"
-  -DSOURCE_TIME_INTEGRATOR=auto -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
+  -DRESOLVED_SOURCE_TIME_INTEGRATOR=midpoint-converged
   -P "${APRL_TIME_INTEGRATOR_SCRIPT}")
 aprl_required_test(required.algorithms.staggered-ineligible ${APRL_TIME_INTEGRATOR_TEST}
   "-DWORK=${APRL_VERIFY_WORK}/algorithm-staggered-ineligible" -DSHAPE=quintic-compensated

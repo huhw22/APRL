@@ -772,14 +772,18 @@ namespace aprl
       const bool radiationScreenRequested=!config_.radiationScreenFile.empty();
       const bool needsSplit=particleSubsteps_>1 || maximumLocalMagnetSubsteps_>1 || forwardAnalytic;
       const bool needsOrdinaryDiagnostics=needsSplit || size_>1;
-      if (mode==SourceTimeIntegrator::Auto)
-        // Preserve numerical Auto on MPI and with an LW screen.
-        mode=(size_==1 || forwardAnalytic) && supportsLeapfrog &&
-          (!radiationScreenRequested || forwardAnalytic) &&
-          (!needsOrdinaryDiagnostics || supportsSplitDiagnostics)
-          ? SourceTimeIntegrator::StaggeredBoris : SourceTimeIntegrator::MidpointConverged;
       const char* workAudit=std::getenv("APRL_PLANAR_WORK_AUDIT");
-      if (workAudit && std::string(workAudit)=="1" &&
+      const bool workAuditEnabled=workAudit && std::string(workAudit)=="1";
+      if (mode==SourceTimeIntegrator::Auto) {
+        const int canUseStaggered=supportsLeapfrog &&
+          (!needsOrdinaryDiagnostics || supportsSplitDiagnostics) &&
+          (needsSplit || (!radiationScreenRequested && !workAuditEnabled));
+        int allCanUseStaggered=0;
+        MPI_Allreduce(&canUseStaggered,&allCanUseStaggered,1,MPI_INT,MPI_MIN,communicator_);
+        mode=allCanUseStaggered ? SourceTimeIntegrator::StaggeredBoris
+                               : SourceTimeIntegrator::MidpointConverged;
+      }
+      if (workAuditEnabled &&
           (!sources_.solePrescribedPlanarUndulator() ||
            (mode==SourceTimeIntegrator::StaggeredBoris && !needsSplit)))
         throw std::invalid_argument("Planar work audit requires one prescribed planar undulator "

@@ -66,14 +66,14 @@ int main(int argc, char** argv) {
     check(aprl::MeshConfig(), false);
     check(load(source, "").mesh, false);
     using aprl::SourceTimeIntegrator;
-    require(aprl::MeshConfig().sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged &&
-            load(source, "").mesh.sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged,
-            "An older card without a source time integrator should retain converged midpoint");
+    require(aprl::MeshConfig().sourceTimeIntegrator == SourceTimeIntegrator::Auto &&
+            load(source, "").mesh.sourceTimeIntegrator == SourceTimeIntegrator::Auto,
+            "Omitting the source time integrator should select the automatic Boris policy");
     const auto legacy = load(source, "  particle_coupling: conservative-source\n"
                                      "  longitudinal_shape: linear-binomial3\n").mesh;
     check(legacy, false);
-    require(legacy.sourceTimeIntegrator == SourceTimeIntegrator::MidpointConverged,
-            "Existing conservative-source card lost converged midpoint");
+    require(legacy.sourceTimeIntegrator == SourceTimeIntegrator::Auto,
+            "The conservative-source key should use the same time integrator default");
     require(load(source, "  particle_coupling: conservative-source\n"
                          "  source_time_integrator: auto\n")
               .mesh.sourceTimeIntegrator == SourceTimeIntegrator::Auto,

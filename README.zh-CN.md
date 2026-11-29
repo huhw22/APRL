@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-当前稳定 CPU 发行版为 **APRL 2.1.3**（`v2.1.3`），支持 MPI 和 OpenMP。此版可选用解析轨道 LW 屏、二极铁高斯端场及磁元件独立粒子微步。旧输入卡沿用收敛中点默认行为。 [发行说明](docs/releases/2.1.3.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
+当前稳定 CPU 发行版为 **APRL 2.1.3**（`v2.1.3`），支持 MPI 和 OpenMP。兼容工况默认使用交错 Boris，二极铁使用高斯形平滑端场。解析轨道 LW 屏及磁元件独立粒子微步按需启用。 [发行说明](docs/releases/2.1.3.md) · [十万电子束团启动示例](examples/beam_cpml_100k/README.zh-CN.md)
 
 APRL 的英文全称为 **Accelerator Particles and Radiation in Lorentz
 Frames**。APRL 是采用 C++/MPI 实现的加速器粒子与辐射模拟程序，主可执行
@@ -17,12 +17,12 @@ GPU 独立测试分支为 `wfollowm_dev/gpu-test-20261129`，标签为 `gpu-test
 
 | 设置 | 推进方式 | 使用范围 |
 |---|---|---|
-| `auto` | 优先使用显式交错 Boris | 支持条件以外用原容差中点法 |
+| `auto`（缺省） | 优先使用显式交错 Boris | 需要中点配置时使用原容差中点法 |
 | `staggered-boris` | 整时刻取自场，提交一次电流，并可对子步中的已知外场细化 | 多 MPI 配普通场屏和粒子屏，匹配的 x/z 三点形状 |
 | `midpoint-two` | 每个有活动粒子的场步固定两轮中点试算 | 能量交换对照 |
 | `midpoint-converged` | 按原力和做功容差迭代 | 严格中点对照和旧卡兼容 |
 
-旧卡省略时间推进方式时沿用原容差的 `midpoint-converged`，包括写有 `particle_coupling: conservative-source` 的卡。显式设置 `source_time_integrator: auto` 时，在适用配置下优先使用交错 Boris。多 MPI 搭配数值外场时，`auto` 仍选用收敛中点。若未指定旧耦合键，单独启用 `undulator_particle_pusher: forward-analytic` 也会采用自动选择。实际选择写入运行清单。默认形状为 `linear-binomial3` 三点核，中点法也支持 `quintic-compensated` 五次补偿。
+省略 `source_time_integrator` 时使用 `auto`，包括含 `particle_coupling: conservative-source` 的旧卡。单 MPI 和多 MPI 的兼容工况都优先使用交错 Boris。可显式设置 `midpoint-converged` 或 `midpoint-two` 来使用中点推进。实际选择写入运行清单。默认形状为 `linear-binomial3` 三点核，中点法也支持 `quintic-compensated` 五次补偿。
 
 FEL 辐射计算按场屏相位、绝对带能和增益检验分辨率。若关注实验室系电子微小的平均净失能，需单独做加密对照。计算系做功残差衡量的是离散轨迹与沉积电流的功交换一致性。
 

@@ -120,7 +120,7 @@ CPML 厚度不属于上述保护格：配置的两层 z CPML 单独加在推导�
 
 `particle_steps_per_undulator_period` 是最短波荡周期的最少 Boris 采样。读入并 boost 后，程序由任一粒子单个 Maxwell 步的最大实验室 z 前进量选择最小整数子步数。`maximum_particle_substeps` 是正成本上限，默认 4096；超出时硬错误并给出所需上限和场步/z 单元细化建议。
 
-旧卡省略 `mesh.source_time_integrator` 时沿用 `midpoint-converged`。显式设置 `auto` 可在适用配置下优先选择交错 Boris。不指定时间推进和旧耦合键时，单独启用 `forward-analytic` 也会走自动选择。
+省略 `mesh.source_time_integrator` 时使用 `auto`，包括含旧耦合键的输入卡。单 MPI 和多 MPI 的兼容工况都优先使用交错 Boris。五次补偿核或依赖中点推进的诊断等工况自动选择 `midpoint-converged`。也可显式固定为 `midpoint-converged` 或 `midpoint-two`。
 
 `mesh.undulator_particle_pusher` 默认为 `boris`。对单个处方平面波荡器，可在 `mesh.source_time_integrator: staggered-boris` 下选择 `forward-analytic`。一个场步内，在两个自场半踢之间，近轴前向粒子在周期主体内通过解析积分推进，处方磁场为零的完整场步直接漂移。端场或超出解析适用范围的步使用 Boris。
 
@@ -332,7 +332,7 @@ sources:
       max_particle_substep_s: 2.0e-16
 ```
 
-`fringe_sigma` 使用输入的实验室长度单位。省略时沿用硬边。指定后，磁铁两侧分别增加有限支撑的高斯形端场，体内的长度和 `field_T` 保留。轴上尾场为 `(1+s) exp(-s)` 乘五次截断函数，其中 `s = d²/(2σ²)`，`d` 为距物理端面的距离。距端面 `σ sqrt(-2 log(fringe_relative_cutoff))` 处场归零，默认截断参数为 `1.0e-9`。离轴场包含与轴上包络导数匹配的纵向分量和二阶横向修正，保持散度为零。它是中平面附近的规定场模型，法向离轴距离应相对端场尺度足够小。加上端场会增大轴上磁场积分，比较弯转角时应计入端场。
+`fringe_sigma` 使用输入的实验室长度单位，省略时取 `length / 12`，也可显式设为其他正值。磁铁两侧都有有限支撑的高斯形端场，体内的长度和 `field_T` 保留。轴上尾场为 `(1+s) exp(-s)` 乘五次截断函数，其中 `s = d²/(2σ²)`，`d` 为距物理端面的距离。距端面 `σ sqrt(-2 log(fringe_relative_cutoff))` 处场归零，默认截断参数为 `1.0e-9`。离轴场包含与轴上包络导数匹配的纵向分量和二阶横向修正，保持散度为零。它是中平面附近的规定场模型，法向离轴距离应相对端场尺度足够小。端场会增大轴上磁场积分，计算弯转角及布置相邻元件和参考区时应计入端场。
 
 `max_particle_substep_s` 可分别给二极铁或四极铁设置，始终以计算系秒填写。粒子在该场步内因果可达的纵向范围与元件作用区相交时才应用上限。多个上限同时适用时取最小值，叠加到原数值子步要求上。Maxwell 场步保持原值。最大可能子步数在启动时按 `mesh.maximum_particle_substeps` 检查。有限距离 LW 虚拟屏可采用数值 `midpoint-converged`，直接累计已提交的子步轨迹。
 

@@ -28,7 +28,7 @@ int main(int argc, char** argv)
     {
       std::cout << "APRL " << APRL_VERSION << "\nUsage: aprl <configuration.yaml>\n"
         "Source time integration (mesh.source_time_integrator):\n"
-        "  auto                 prefer staggered Boris on supported configurations\n"
+        "  auto (default)       prefer staggered Boris, use converged midpoint when required\n"
         "  staggered-boris      explicit half-step momentum and charge-matched current\n"
         "  midpoint-two         two midpoint coupling trials\n"
         "  midpoint-converged   original midpoint stopping tolerance\n"

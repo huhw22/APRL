@@ -2,7 +2,7 @@
 
 [中文说明](README.zh-CN.md)
 
-The stable CPU release is **APRL 2.1.3** (`v2.1.3`). It supports MPI and OpenMP. Version 2.1.3 adds optional LW screen sampling of analytic planar-undulator trajectories, Gaussian dipole fringes, and per-element particle microsteps. Existing input cards keep the converged midpoint default. See the [release notes](docs/releases/2.1.3.md) and the [100,000-electron beam example](examples/beam_cpml_100k/README.zh-CN.md).
+The stable CPU release is **APRL 2.1.3** (`v2.1.3`). It supports MPI and OpenMP. Compatible cards default to staggered Boris, and dipoles use smooth Gaussian-shaped fringes. LW screen sampling of analytic planar-undulator trajectories and per-element particle microsteps are optional. See the [release notes](docs/releases/2.1.3.md) and the [100,000-electron beam example](examples/beam_cpml_100k/README.zh-CN.md).
 
 APRL is a C++/MPI program for accelerator-particle and radiation simulations
 in Lorentz-boosted frames. The primary executable is `aprl`. Electromagnetic
@@ -17,19 +17,17 @@ Select the source time integrator with `mesh.source_time_integrator`.
 
 | Setting | Time advance | Use |
 |---|---|---|
-| `auto` | Prefer staggered Boris where supported | Original midpoint tolerance for other supported configurations |
+| `auto` (default) | Prefer staggered Boris where supported | Converged midpoint for configurations that require it |
 | `staggered-boris` | Integer-time self-field gather and one current deposit, with prescribed-field substeps when requested | CPU MPI with ordinary screens and matched x/z three-point shapes |
 | `midpoint-two` | Fixed two midpoint trials when particles are active | Controlled energy-exchange comparison |
 | `midpoint-converged` | Original midpoint force and work tolerances | Higher work consistency and legacy input compatibility |
 
-Older cards with no time integrator setting retain the original converged
-midpoint policy, including cards that specify `particle_coupling: conservative-source`.
-Set `source_time_integrator: auto` to prefer staggered Boris where supported.
-With the numerical pusher on multiple MPI ranks, `auto` uses converged midpoint.
-Selecting `undulator_particle_pusher: forward-analytic` by itself also opts into
-automatic selection when the card has no legacy coupling selector.
-The run manifest records the selected mode. The default three-point source
-shape is `linear-binomial3`. Midpoint also supports `quintic-compensated`.
+Omitting `source_time_integrator` selects `auto`, including with the legacy
+`particle_coupling: conservative-source` key. Compatible single- and multi-rank
+cards use staggered Boris. Set `source_time_integrator: midpoint-converged`
+or `midpoint-two` to select a midpoint policy explicitly. The run manifest
+records the resolved mode. The default three-point source shape is
+`linear-binomial3`. Midpoint also supports `quintic-compensated`.
 
 For FEL radiation runs, assess resolution with the field phase, absolute band
 energy and gain. Small mean electron energy loss in the laboratory frame needs
@@ -50,8 +48,7 @@ mesh:
 Both advances share the Cowan moving window, its matched reference supply,
 held fixed-plane HDF5 input and charge-matched current deposition. Staggered
 Boris supports prescribed-field substeps and CPU rank decomposition with
-ordinary particle and native field planes. Choose `staggered-boris`
-explicitly to opt in on CPU MPI cards. The virtual LW screen supports
+ordinary particle and native field planes. The virtual LW screen supports
 staggered Boris with analytic planar-undulator tracking or prescribed-field
 numerical substeps. Numerical midpoint supports the LW screen, substep work
 diagnostics and the quintic shape. [Finite-distance screen configuration](docs/YAML_CONFIGURATION.md#finite-distance-radiation-screen)
@@ -111,7 +108,7 @@ require that boundary source are outside the validated scope.
 - E and B are advanced on a staggered Yee lattice in SI units.
 - The default `cowan-z` stencil removes vacuum phase error on the axial
   propagation direction; the standard Yee update is retained for regression.
-- The default converged midpoint coupling uses the `linear-binomial3`
+- The default staggered Boris coupling uses the `linear-binomial3`
   longitudinal kernel. The midpoint integrators also support `quintic-compensated`.
   Select the optional analytic pusher for a prescribed planar undulator with
   staggered Boris or two-round midpoint stepping. End-field and other fallback

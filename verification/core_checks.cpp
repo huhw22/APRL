@@ -23,6 +23,7 @@
 #include "eb_initial_field.h"
 #include "eb_mpi.h"
 #include "eb_particles.h"
+#include "eb_sources.h"
 #include "longitudinal_mesh.h"
 #include "particle_file.h"
 
@@ -52,6 +53,33 @@ namespace
       "General shutdown watchdog default changed");
     require(runtime.shutdownWatchdogFinalizeTimeoutSeconds == 60,
       "MPI_Finalize watchdog default changed");
+
+    aprl::SIMagneticElement dipole;
+    dipole.type = aprl::SIMagnetType::UniformDipole;
+    dipole.length = 2.4e-3;
+    dipole.peakMagneticField = 0.667;
+    aprl::SIMagneticElement explicitDipole = dipole;
+    explicitDipole.dipoleFringeSigma = dipole.length / 12.0;
+    dipole.prepare();
+    explicitDipole.prepare();
+    require(dipole.interactionEntranceLab() == explicitDipole.interactionEntranceLab() &&
+            dipole.interactionExitLab() == explicitDipole.interactionExitLab(),
+      "Default dipole support differs from explicit length/12 support");
+    require(dipole.interactionEntranceLab() < dipole.physicalEntranceLab() &&
+            dipole.interactionExitLab() > dipole.physicalExitLab(),
+      "Default dipole must have a fringe beyond both physical edges");
+    aprl::FieldVector<double> point(0.0);
+    point[0] = 5.0e-5;
+    point[2] = -explicitDipole.dipoleFringeSigma;
+    aprl::SIFieldValue actual, expected;
+    dipole.fieldsLab(point, 0.0, actual);
+    explicitDipole.fieldsLab(point, 0.0, expected);
+    require(actual.magnetic[0] > 0.0 && actual.magnetic[2] > 0.0,
+      "Default dipole entrance fringe did not contribute both field components");
+    for (unsigned axis = 0; axis < 3; ++axis)
+      require(actual.magnetic[axis] == expected.magnetic[axis],
+        "Default dipole field differs from explicit length/12 field");
+
     if (rank == 0)
       std::cout << "shutdown_watchdog_timeout_s=600 "
                    "finalize_timeout_s=60" << std::endl;
