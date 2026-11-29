@@ -298,7 +298,7 @@ namespace aprl
       trajectoryWriter_(), energyLedgerWriter_(), lastEnergyLedgerRecord_(),
       trajectoryRhythmSI_(0.0), nextTrajectorySampleTime_(0.0),
       trajectorySamplesSinceFlush_(0), particleSubsteps_(1),
-      undulatorFringeSubsteps_(0),
+      undulatorFringeSubsteps_(0), radiationSampleSubsteps_(0),
       energyLedgerPrescribedWork_(0.0L),
       energyLedgerBoundarySourceWork_(0.0L),
       energyLedgerBoundarySourceAbsWork_(0.0L),
@@ -745,17 +745,19 @@ namespace aprl
       const bool supportsLeapfrog=
         config_.mesh.longitudinalBinomial3 && config_.mesh.transverseXBinomial3 &&
         !config_.mesh.oneWaySourceDiagnostic && !config_.mesh.particleBalance.enabled &&
-        config_.radiationScreenFile.empty() && !ParticleForceProbe::enabled() &&
+        !ParticleForceProbe::enabled() &&
         !std::getenv("APRL_PARTICLE_MOMENTUM_PROBE");
       const bool supportsSplitDiagnostics=!config_.energyLedger.enabled &&
         !config_.trajectory.enabled && config_.detectors.energyPlanes.empty() &&
         !config_.detectors.substepParticlePlanes;
       const bool forwardAnalytic=config_.mesh.forwardAnalyticUndulator;
+      const bool radiationScreenRequested=!config_.radiationScreenFile.empty();
       const bool needsSplit=particleSubsteps_>1 || forwardAnalytic;
       const bool needsOrdinaryDiagnostics=needsSplit || size_>1;
       if (mode==SourceTimeIntegrator::Auto)
-        // Retain the midpoint default on MPI cards unless analytic is requested.
+        // Preserve numerical Auto on MPI and with an LW screen.
         mode=(size_==1 || forwardAnalytic) && supportsLeapfrog &&
+          (!radiationScreenRequested || forwardAnalytic) &&
           (!needsOrdinaryDiagnostics || supportsSplitDiagnostics)
           ? SourceTimeIntegrator::StaggeredBoris : SourceTimeIntegrator::MidpointConverged;
       const char* workAudit=std::getenv("APRL_PLANAR_WORK_AUDIT");
@@ -765,6 +767,8 @@ namespace aprl
         throw std::invalid_argument("Planar work audit requires one prescribed planar undulator "
           "and midpoint or split staggered propagation");
       if (forwardAnalytic) {
+        if (radiationScreenRequested && mode==SourceTimeIntegrator::MidpointTwo)
+          throw std::invalid_argument("forward-analytic with radiation_screen requires staggered-boris");
         if (!supportsLeapfrog || !supportsSplitDiagnostics || !sources_.solePrescribedPlanarUndulator() ||
             (mode!=SourceTimeIntegrator::StaggeredBoris && mode!=SourceTimeIntegrator::MidpointTwo))
           throw std::invalid_argument("forward-analytic requires matched x/z three-point shapes, "
@@ -802,6 +806,9 @@ namespace aprl
       if (mode==SourceTimeIntegrator::StaggeredBoris) {
         if(!supportsLeapfrog) throw std::invalid_argument("staggered-boris requires "
           "matched x/z linear-binomial3, native detectors and self-consistent feedback");
+        if (radiationScreenRequested && !needsSplit)
+          throw std::invalid_argument("staggered-boris with radiation_screen requires "
+            "external-field substeps or forward-analytic");
         if(needsOrdinaryDiagnostics) {
           if(!supportsSplitDiagnostics)
             throw std::invalid_argument("Staggered Boris with external substeps or MPI "
@@ -811,6 +818,34 @@ namespace aprl
               std::to_string(particleSubsteps_) +
               " prescribed-field Boris substeps per field step; exact release remainder width");
           }
+        }
+        if (radiationScreenRequested) {
+          radiationSampleSubsteps_ = particleSubsteps_;
+          if (forwardAnalytic) {
+            radiationSampleSubsteps_ = undulatorFringeSubsteps_;
+            const Double diagnosticCap = config_.radiationScreenTrajectorySubstepS;
+            if (diagnosticCap > 0.0) {
+              const long double required = std::max(1.0L,
+                std::ceil(static_cast<long double>(globalGeometry_.dt) / diagnosticCap));
+              if (required > config_.mesh.maximumParticleSubsteps) {
+                std::ostringstream message;
+                message << std::setprecision(17)
+                        << "radiation_screen.trajectory_substep_s=" << diagnosticCap
+                        << " requires " << required << " samples per field step, "
+                        << "above mesh.maximum_particle_substeps="
+                        << config_.mesh.maximumParticleSubsteps;
+                throw std::runtime_error(message.str());
+              }
+              radiationSampleSubsteps_ = static_cast<unsigned>(required);
+            }
+          }
+          std::ostringstream message;
+          message << std::setprecision(17)
+                  << "[radiation-screen] Maxwell step=" << globalGeometry_.dt
+                  << " s; " << (forwardAnalytic ? "analytic orbit samples="
+                                                 : "physical Boris substeps=")
+                  << radiationSampleSubsteps_ << " per full field step";
+          logRoot(communicator_, message.str());
         }
       }
     }
@@ -1664,6 +1699,10 @@ namespace aprl
     if (!detectorConfig_.energyPlanes.empty())
       modeled += static_cast<long double>(ParticleWorkspace::PreparationBatchCapacity) *
         particleSubsteps_ * detectorConfig_.energyPlanes.size() * sizeof(EnergyPlaneCrossing);
+    if (!config_.radiationScreenFile.empty())
+      modeled += static_cast<long double>(ParticleWorkspace::PreparationBatchCapacity) *
+        std::max({particleSubsteps_, undulatorFringeSubsteps_, radiationSampleSubsteps_}) *
+        sizeof(RadiationSegment);
     if (rank_ == 0)
       for (const auto& plane : detectorConfig_.energyPlanes)
         modeled += static_cast<long double>(plane.bufferSamples) * 1024.L;

@@ -28,9 +28,17 @@ radiation_screen:
 
 旧输入卡兼容其中的 `frequencies_hz` 列表，有时窗时它只作为 `requested_frequency_hz` 写入文件，供后处理选取默认频点。旧卡若只设置了频点，需要先补上覆盖信号的到达时窗与格宽。连续运行支持正常关闭，checkpoint/restart 和 `ballistic_outside_transverse` 模式仍沿用本探测器的原有约束。
 
+### 解析波荡器轨道
+
+选用 `mesh.source_time_integrator: staggered-boris` 和 `mesh.undulator_particle_pusher: forward-analytic` 时，有限距离屏会在已接受的解析轨道上取步内样点。可在 `radiation_screen` 内设置正的 `trajectory_substep_s`，单位为计算系秒，每个完整场步取向上取整后的等间隔轨迹段。省略时使用原高斯端场回退的整步子步数作为取样数。取样数受 `mesh.maximum_particle_substeps` 上限限制。这个参数只控制解析轨道的屏取样，端场和其他数值回退仍记录实际的 Boris 子步。
+
+开启屏后，Maxwell 场步、推进接受的轨道终点和电流沉积继续使用原场步。已有的数值中点屏输入仍可直接重放。显式的数值交错 Boris 屏需启用外场子步。解析波荡器的有限距离屏使用交错 Boris，普通网格场屏和粒子过面屏可以同时保留。
+
+交错推进在当前场时刻完成的自场半踢，其动量变化计入该步的首个屏轨迹段。留待下一场时刻的半踢在下一步记录。
+
 ## 每个受力子步如何贡献到屏
 
-设第 j 个已经提交的 Boris 子步的实验室端点为 (t₀, r₀, u₀)、(t₁, r₁, u₁)，其中 u = γβ。对每个像素位置 X，按子步中点计算 R = |X − rₘ|、n = (X − rₘ)/R。实验室到达时钟满足 dT = (1 − n·β)dt。对子步冻结几何、对动量变化积分，获得该步电场的带符号时间面积
+设第 j 个已提交的 Boris 子步或解析轨道取样段的实验室端点为 (t₀, r₀, u₀)、(t₁, r₁, u₁)，其中 u = γβ。对每个像素位置 X，按轨迹段中点计算 R = |X − rₘ|、n = (X − rₘ)/R。实验室到达时钟满足 dT = (1 − n·β)dt。对子步或取样段冻结几何、对动量变化积分，获得该段电场的带符号时间面积
 
 ```text
 F(n,β) = n × (n × β) / (1 − n·β)
@@ -79,4 +87,4 @@ sinc(x) = sin(x)/x ，sinc(0) = 1
 
 设 S 为有动量变化的已提交宏粒子子步总数，P 为屏像素数，Nₜ 为到达时间格数。PIC 的辐射累计工作约随 S×P 增长，还取决于每段覆盖的时间格数。各 MPI 进程分别处理本地粒子，通过 OpenMP 分摊像素工作。结束时将波形归约，由根进程写盘。双精度时域数组每进程为 48PNₜ 字节，另有轨迹批和工作缓冲，内存不随频点数增长。离线直接计算 F 个频点的工作量为 O(PNₜF)，与原束团粒子数无关。
 
-根属性 `committed_substeps`、`accelerated_segments`、`clipped_substeps` 分别为物理子步数、实际参与辐射累加的子步数和终止截取子步数。`max_accumulation_s` 是各进程中最大的累计内核时间。`storage_bytes_per_rank` 记录屏累加器容量。
+根属性 `committed_substeps`、`accelerated_segments`、`clipped_substeps` 分别为提交给屏的轨迹段数、实际参与辐射累加的段数和终止截取段数。解析轨道的屏取样段也计入其中。`max_accumulation_s` 是各进程中最大的累计内核时间。`storage_bytes_per_rank` 记录屏累加器容量。

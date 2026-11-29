@@ -196,6 +196,7 @@ namespace aprl
     unsigned int trajectorySamplesSinceFlush_;
     unsigned int particleSubsteps_;
     unsigned int undulatorFringeSubsteps_;
+    unsigned int radiationSampleSubsteps_;
     long double energyLedgerPreviousPower_[6];
     long double energyLedgerOutwardEnergy_[6];
     long double energyLedgerPrescribedWork_;

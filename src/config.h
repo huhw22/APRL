@@ -474,6 +474,7 @@ namespace aprl
     DetectorConfig detectors;
     std::string radiationScreenFile;
     RadiationScreenSpec radiationScreen;
+    Double radiationScreenTrajectorySubstepS = 0.0;
   };
 
   class YamlConfigLoader

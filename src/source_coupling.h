@@ -26,7 +26,7 @@ public:
   void swapLeapfrogMagnetic();
   void beginLeapfrog(EBFieldGrid&, const FieldVector<Double>&,
       const std::vector<RelativisticParticleSI>&,unsigned,unsigned,unsigned,bool,bool,
-      unsigned fringeSteps=0);
+      unsigned fringeSteps=0, unsigned radiationSamples=0);
   // Supply the prescribed device after beginLeapfrog enables the forward orbit.
   void configureForwardPlanar(const SIFieldSourceSet&,const BoostFrameTransform&);
   void auditPlanarWork(std::size_t step, const EBGridGeometry& globalGeometry,
@@ -35,7 +35,7 @@ public:
   void pushLeapfrog(RelativisticParticleSI&,const SIFieldSourceSet&,
       const BoostFrameTransform&,Double,Double,Double*,BorisWork*,ParticleSubstepObserver*);
   void pushSplitLeapfrog(RelativisticParticleSI&,const SIFieldSourceSet&,
-      const BoostFrameTransform&,Double time,Double dt);
+      const BoostFrameTransform&,Double time,Double dt,ParticleSubstepObserver*);
   void leapfrogPlaneMomenta(RelativisticParticleSI&,RelativisticParticleSI&,double);
   RelativisticParticleSI leapfrogSynchronizedParticle(const RelativisticParticleSI&,
       const FieldVector<Double>&,const SIFieldSourceSet&,const BoostFrameTransform&,double);
