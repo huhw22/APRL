@@ -159,6 +159,158 @@ APRL_FORWARD_ORBIT_HD inline bool solveBodyStep(
 
 } // namespace detail
 
+// Dense diagnostic samples of a completed external-field orbit. The body uses
+// the same fixed midpoint and polynomial moments as the accepted full step.
+// The unrounded clock is normalized to the full step's accepted duration so
+// diagnostic sampling cannot move the endpoints or change the main advance.
+struct AcceptedOrbit {
+    enum class Path { None, Drift, Body };
+
+    Path path = Path::None;
+    double duration = 0.0;
+    double beginPosition[3] = {}, endPosition[3] = {};
+    double beginVelocity[3] = {}, endVelocity[3] = {};
+    double lightSpeed = 0.0, gammaBox = 0.0;
+    double waveNumber = 0.0, boostGamma = 0.0, boostBeta = 0.0, doppler = 0.0;
+    double gamma = 0.0, inverseGamma = 0.0, oneMinusBeta = 0.0;
+    double nX = 0.0, nY = 0.0, initialOffset = 0.0, initialUn = 0.0;
+    double strength = 0.0, canonical = 0.0, unMid = 0.0, amplitude = 0.0;
+    double scaledOffsetMid = 0.0, advanceEnd = 0.0, clockEnd = 0.0;
+    double lead = 0.0, next = 0.0, w0 = 0.0, w1 = 0.0, w2 = 0.0;
+    double square0 = 0.0, square1 = 0.0, square2 = 0.0, square3 = 0.0, square4 = 0.0;
+    detail::Phase start{};
+
+    APRL_FORWARD_ORBIT_HD void captureStart(const double (&x)[3], const double (&u)[3])
+    {
+        for (int axis = 0; axis < 3; ++axis) {
+            beginPosition[axis] = x[axis];
+            beginVelocity[axis] = u[axis];
+        }
+    }
+
+    APRL_FORWARD_ORBIT_HD void captureEnd(const double (&x)[3], const double (&u)[3])
+    {
+        for (int axis = 0; axis < 3; ++axis) {
+            endPosition[axis] = x[axis];
+            endVelocity[axis] = u[axis];
+        }
+    }
+
+    APRL_FORWARD_ORBIT_HD double integratedTransverseMass(
+        double advance, detail::CosineIntegrals moment) const
+    {
+        return w0 * advance + w1 * moment.first + w2 * moment.second;
+    }
+
+    APRL_FORWARD_ORBIT_HD double clock(double advance, detail::CosineIntegrals moment) const
+    {
+        const double integratedSquare = square0 * advance + square1 * moment.first
+            + square2 * moment.second + square3 * moment.third + square4 * moment.fourth;
+        return oneMinusBeta * advance + lead * integratedTransverseMass(advance, moment)
+            + next * integratedSquare;
+    }
+
+    APRL_FORWARD_ORBIT_HD void prepareBody()
+    {
+        const double inverseGammaSquared = inverseGamma * inverseGamma;
+        lead = 0.5 * inverseGammaSquared;
+        next = 1.5 * lead * lead;
+        amplitude = strength * detail::coshNearAxis(scaledOffsetMid);
+        const double baseW = 1.0 + unMid * unMid;
+        w0 = baseW + canonical * canonical;
+        w1 = 2.0 * canonical * amplitude;
+        w2 = amplitude * amplitude;
+        square0 = w0 * w0;
+        square1 = 2.0 * w0 * w1;
+        square2 = w1 * w1 + 2.0 * w0 * w2;
+        square3 = 2.0 * w1 * w2;
+        square4 = w2 * w2;
+        clockEnd = clock(advanceEnd, detail::integrateCosines(start, advanceEnd));
+    }
+
+    APRL_FORWARD_ORBIT_HD bool isDrift() const { return path == Path::Drift; }
+
+    // Elapsed time is in the computational frame, measured from the start
+    // of this external step. Motion due to the self-field kicks is recorded
+    // separately by the caller.
+    APRL_FORWARD_ORBIT_HD bool sample(double elapsedBox, double (&x)[3], double (&u)[3]) const
+    {
+        if (path == Path::None || !(elapsedBox >= 0.0 && elapsedBox <= duration))
+            return false;
+        if (elapsedBox == 0.0 || elapsedBox == duration) {
+            const bool atEnd = elapsedBox == duration;
+            for (int axis = 0; axis < 3; ++axis) {
+                x[axis] = atEnd ? endPosition[axis] : beginPosition[axis];
+                u[axis] = atEnd ? endVelocity[axis] : beginVelocity[axis];
+            }
+            return true;
+        }
+        if (isDrift()) {
+            const double drift = (lightSpeed * elapsedBox) / gammaBox;
+            for (int axis = 0; axis < 3; ++axis) {
+                x[axis] = beginPosition[axis] + drift * beginVelocity[axis];
+                u[axis] = beginVelocity[axis];
+            }
+            return true;
+        }
+
+        const double fraction = elapsedBox / duration;
+        const double target = clockEnd * fraction;
+        double lower = 0.0;
+        double upper = advanceEnd;
+        double advance = advanceEnd * fraction;
+        detail::CosineIntegrals moment{};
+        bool converged = false;
+        for (int evaluation = 0; evaluation < 64; ++evaluation) {
+            moment = detail::integrateCosines(start, advance);
+            const double residual = clock(advance, moment) - target;
+            if (::fabs(residual) <= 4.0e-15 * target) {
+                converged = true;
+                break;
+            }
+            if (residual < 0.0)
+                lower = advance;
+            else
+                upper = advance;
+            const double wEnd = w0 + moment.end.cosine * (w1 + w2 * moment.end.cosine);
+            const double slope = oneMinusBeta + wEnd * (lead + next * wEnd);
+            const double trial = advance - residual / slope;
+            advance = trial > lower && trial < upper ? trial : lower + 0.5 * (upper - lower);
+        }
+        if (!converged)
+            return false;
+
+        const double wUx0 = canonical * w0;
+        const double wUx1 = canonical * w1 + amplitude * w0;
+        const double wUx2 = canonical * w2 + amplitude * w1;
+        const double wUx3 = amplitude * w2;
+        const double integratedWUx = wUx0 * advance + wUx1 * moment.first
+            + wUx2 * moment.second + wUx3 * moment.third;
+        const double integratedWUxCosine = wUx0 * moment.first + wUx1 * moment.second
+            + wUx2 * moment.third + wUx3 * moment.fourth;
+        const double scale = inverseGamma / waveNumber;
+        const double dx = scale * (canonical * advance + amplitude * moment.first + lead * integratedWUx);
+        const double dy = scale * unMid * (advance + lead * integratedTransverseMass(advance, moment));
+        const double dUn = -scale * strength * waveNumber * detail::sinhNearAxis(scaledOffsetMid)
+            * (canonical * moment.first + amplitude * moment.second + lead * integratedWUxCosine);
+        const double uw = canonical + strength * detail::coshNearAxis(waveNumber * (initialOffset + dy))
+            * moment.end.cosine;
+        const double un = initialUn + dUn;
+        const double transverseMass = 1.0 + uw * uw + un * un;
+        if (!(transverseMass < gamma * gamma))
+            return false;
+        const double positive = (gamma + ::sqrt(gamma * gamma - transverseMass)) / doppler;
+        x[0] = beginPosition[0] + (nY * dx + nX * dy);
+        x[1] = beginPosition[1] + (-nX * dx + nY * dy);
+        x[2] = beginPosition[2] + (advance / (waveNumber * boostGamma)
+            - boostBeta * (lightSpeed * elapsedBox));
+        u[0] = nY * uw + nX * un;
+        u[1] = -nX * uw + nY * un;
+        u[2] = 0.5 * (positive - transverseMass / positive);
+        return true;
+    }
+};
+
 // The external subflow cannot leave its relativistic light cone. This
 // conservative interval also covers a step that straddles a field edge.
 APRL_FORWARD_ORBIT_HD inline bool touchesFringe(
@@ -184,7 +336,8 @@ APRL_FORWARD_ORBIT_HD inline bool touchesFringe(
 APRL_FORWARD_ORBIT_HD inline bool advance(
     const prescribed_orbit::BoostedPlanarUndulator& device,
     double (&position)[3], double (&properVelocity)[3], double time, double dt,
-    double particleCharge, double particleMass, double lightSpeed)
+    double particleCharge, double particleMass, double lightSpeed,
+    AcceptedOrbit* trace = nullptr)
 {
     using namespace detail;
     const auto& magnet = device.magnet;
@@ -202,8 +355,17 @@ APRL_FORWARD_ORBIT_HD inline bool advance(
     const double drift = distance / gammaBox;
     if (relativeZ + distance * doppler < -magnet.fringeExtent
         || relativeZ - distance / doppler > magnet.length + magnet.fringeExtent) {
+        if (trace)
+            trace->captureStart(position, properVelocity);
         for (int axis = 0; axis < 3; ++axis)
             position[axis] += drift * properVelocity[axis];
+        if (trace) {
+            trace->duration = dt;
+            trace->lightSpeed = lightSpeed;
+            trace->gammaBox = gammaBox;
+            trace->captureEnd(position, properVelocity);
+            trace->path = AcceptedOrbit::Path::Drift;
+        }
         return true;
     }
 
@@ -280,12 +442,38 @@ APRL_FORWARD_ORBIT_HD inline bool advance(
             return false;
         const double positiveEnd = (gamma + ::sqrt(gamma * gamma - transverseEnd)) / doppler;
         const double zDisplacement = step.advance / (k * device.gamma) - beta * distance;
+        if (trace)
+            trace->captureStart(position, properVelocity);
         position[0] += nY * step.dx + nX * step.dy;
         position[1] += -nX * step.dx + nY * step.dy;
         position[2] += zDisplacement;
         properVelocity[0] = nY * uw + nX * un;
         properVelocity[1] = -nX * uw + nY * un;
         properVelocity[2] = 0.5 * (positiveEnd - transverseEnd / positiveEnd);
+        if (trace) {
+            trace->duration = dt;
+            trace->lightSpeed = lightSpeed;
+            trace->waveNumber = k;
+            trace->boostGamma = device.gamma;
+            trace->boostBeta = beta;
+            trace->doppler = doppler;
+            trace->gamma = gamma;
+            trace->inverseGamma = inverseGamma;
+            trace->oneMinusBeta = oneMinusBeta;
+            trace->nX = nX;
+            trace->nY = nY;
+            trace->initialOffset = positionN;
+            trace->initialUn = initialUn;
+            trace->strength = strength;
+            trace->canonical = canonical;
+            trace->unMid = unMid;
+            trace->scaledOffsetMid = k * offsetMid;
+            trace->advanceEnd = step.advance;
+            trace->start = start;
+            trace->prepareBody();
+            trace->captureEnd(position, properVelocity);
+            trace->path = AcceptedOrbit::Path::Body;
+        }
         return true;
     }
     return false;

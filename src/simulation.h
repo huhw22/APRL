@@ -205,6 +205,7 @@ namespace aprl
     unsigned int particleSubsteps_;
     unsigned int maximumLocalMagnetSubsteps_;
     unsigned int undulatorFringeSubsteps_;
+    unsigned int radiationSampleSubsteps_;
     long double energyLedgerPreviousPower_[6];
     long double energyLedgerOutwardEnergy_[6];
     long double energyLedgerPrescribedWork_;

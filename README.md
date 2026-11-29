@@ -51,8 +51,10 @@ Both advances share the Cowan moving window, its matched reference supply,
 held fixed-plane HDF5 input and charge-matched current deposition. Staggered
 Boris supports prescribed-field substeps and CPU rank decomposition with
 ordinary particle and native field planes. Choose `staggered-boris`
-explicitly to opt in on CPU MPI cards. Midpoint also supports the virtual
-LW screen, substep work diagnostics and the quintic shape.
+explicitly to opt in on CPU MPI cards. The virtual LW screen supports
+staggered Boris with analytic planar-undulator tracking or prescribed-field
+numerical substeps. Numerical midpoint supports the LW screen, substep work
+diagnostics and the quintic shape. [Finite-distance screen configuration](docs/YAML_CONFIGURATION.md#finite-distance-radiation-screen)
 
 These are algorithm settings, not a complete beamline card. Start from
 [config/example.yaml](config/example.yaml), set the actual beam, mesh, magnets

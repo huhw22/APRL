@@ -537,6 +537,8 @@ reference_z = detector_z - reference_length.
 
 顶层 `radiation_screen` 可独立启用实验室固定屏，直接从已提交的物理粒子受力子步生成时域 E、B 波形。可从屏文件在后处理中提取所需频点的复场。像素中心坐标用米，到达时窗用实验室秒。完整输入示例与 HDF5 维度见[有限距离辐射屏](FINITE_RADIATION_SCREEN.md)。
 
+交错 Boris 与 `forward-analytic` 联用时，`radiation_screen.trajectory_substep_s` 可用计算系秒给出解析轨道的诊断取样上限。省略时按高斯端场回退的整步子步数取样。该设置仅用于虚拟屏，Maxwell 场步和电流沉积保持原步长。
+
 ## 轨迹输出
 
 ```yaml

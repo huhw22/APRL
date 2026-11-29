@@ -339,7 +339,8 @@ namespace aprl
       if (root["radiation_screen"])
         validateMapKeys(root["radiation_screen"], "radiation_screen", {
           "enabled", "output_file", "nx", "ny", "x0_m", "y0_m", "dx_m", "dy_m",
-          "z_m", "frequencies_hz", "time_origin_s", "time_start_s", "time_step_s", "time_bins"
+          "z_m", "frequencies_hz", "time_origin_s", "time_start_s", "time_step_s", "time_bins",
+          "trajectory_substep_s"
         });
 
       const YAML::Node trajectory = root["trajectory"];
@@ -2039,6 +2040,14 @@ namespace aprl
         spec.nt = positiveSize(screen["time_bins"], "radiation_screen time_bins");
         if (spec.timeStep <= 0)
           throw configError(screen, "radiation_screen time_step_s must be positive");
+        if (screen["trajectory_substep_s"])
+          {
+            const YAML::Node cap = screen["trajectory_substep_s"];
+            result.radiationScreenTrajectorySubstepS = finiteDouble(
+              cap, "radiation_screen trajectory_substep_s");
+            if (!(result.radiationScreenTrajectorySubstepS > 0.0))
+              throw configError(cap, "radiation_screen trajectory_substep_s must be positive");
+          }
       }
 
     const YAML::Node trajectory = root["trajectory"];

@@ -23,7 +23,7 @@ void Simulation::solveConservativeSourceStep() {
        config_.boundary.cpml.cells[1],particleSubsteps_,config_.energyLedger.enabled,
        config_.energyLedger.enabled || !config_.detectors.particlePlanes.empty() ||
        !config_.detectors.energyPlanes.empty() || config_.trajectory.enabled,
-       undulatorFringeSubsteps_,maximumLocalMagnetSubsteps_>1);
+       undulatorFringeSubsteps_, maximumLocalMagnetSubsteps_>1, radiationSampleSubsteps_);
    if(undulatorFringeSubsteps_) coupling.configureForwardPlanar(sources_,frame_);
    movingWindow_->particleHalo->exchangeAndInstall(*fields_);
    performanceSeconds_[CouplingCacheStage]+=performanceNow()-cacheStart;

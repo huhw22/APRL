@@ -33,6 +33,7 @@ struct ConservativeSourceCoupling::Impl {
  unsigned splitSteps=1;
  unsigned fringeSteps=0;
  bool localMagnetSubsteps=false;
+ unsigned radiationSamples=0;
  bool splitExternal() const { return splitSteps>1 || fringeSteps>0 || localMagnetSubsteps; }
  prescribed_orbit::BoostedPlanarUndulator forwardPlanar;
  unsigned long long forwardAccepted=0,forwardFringe=0,forwardOther=0;
@@ -168,7 +169,7 @@ void ConservativeSourceCoupling::swapLeapfrogMagnetic() {
 void ConservativeSourceCoupling::beginLeapfrog(EBFieldGrid& fields,const Vec& origin,
     const std::vector<RelativisticParticleSI>& particles,unsigned cx,unsigned cy,
     unsigned splitSteps,bool ledger,bool diagnostic,unsigned fringeSteps,
-    bool localMagnetSubsteps) {
+    bool localMagnetSubsteps,unsigned radiationSamples) {
  auto& s=*impl_;
  s.fields=&fields;
  s.origin=origin;
@@ -178,6 +179,7 @@ void ConservativeSourceCoupling::beginLeapfrog(EBFieldGrid& fields,const Vec& or
  s.splitSteps=splitSteps;
  s.fringeSteps=fringeSteps;
  s.localMagnetSubsteps=localMagnetSubsteps;
+ s.radiationSamples=radiationSamples;
  s.forwardPlanar={};
  // Preserve the native B half-level for Ampere and all field diagnostics.
  // The arithmetic center is the split Faraday value in the interior.
@@ -240,15 +242,52 @@ void signedBorisKick(RelativisticParticleSI& p,const Vec& electric,const Vec& ma
  RelativisticBorisPusher::pushMomentum(p.properVelocity,electric,magnetic,
      duration<0. ? -p.charge : p.charge,p.mass,std::abs(duration));
 }
+
+void observeAnalyticOrbit(const forward_planar_orbit::AcceptedOrbit& orbit,
+    RelativisticParticleSI before, const RelativisticParticleSI& endpoint,
+    Double time, Double dt, unsigned samples, ParticleSubstepObserver& observer) {
+  if (!samples)
+    throw std::logic_error("Analytic LW screen requires a positive sample count");
+  // A field-free external step can radiate only in the initial segment
+  // carrying the self-field kicks. The remaining proper velocity is constant.
+  const unsigned intervals = orbit.isDrift() ? 1u : samples;
+  Double segmentStart = time;
+  for (unsigned i=0; i<intervals; ++i) {
+    const bool last = i+1==samples;
+    const Double elapsed = last ? dt : dt*(static_cast<Double>(i+1)/samples);
+    const Double segmentEnd = time+elapsed;
+    if (!(segmentEnd>segmentStart))
+      throw std::runtime_error("Analytic LW trajectory sampling is below time precision");
+    RelativisticParticleSI after(endpoint);
+    if (!last) {
+      double x[3], u[3];
+      if (!orbit.sample(elapsed,x,u))
+        throw std::runtime_error("Could not sample the accepted analytic undulator orbit");
+      for (unsigned axis=0; axis<3; ++axis) {
+        after.position[axis]=x[axis];
+        after.properVelocity[axis]=u[axis];
+      }
+    }
+    observer.observe(before,after,segmentStart,segmentEnd,nullptr);
+    before=after;
+    segmentStart=segmentEnd;
+  }
+}
 }
 
 void ConservativeSourceCoupling::pushSplitLeapfrog(RelativisticParticleSI& p,
-    const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt) {
+    const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt,
+    ParticleSubstepObserver* observer) {
  auto& s=*impl_;
  auto& q=s.slot(p);
  const Double fieldDt=s.fields->geometry().dt;
  const Vec selfElectric=s.electric(p.position,p.position,true,true);
  const Vec selfMagnetic=s.magnetic(p.position,p.position);
+ // Record the momentum before both committed self-field half kicks at this
+ // step's start. The screen includes their net change in the first segment;
+ // the deferred kick at the next field time is recorded by that next step.
+ RelativisticParticleSI radiationStart;
+ if (observer) radiationStart=p;
  if(p.leapfrogHalfStep)
    signedBorisKick(p,selfElectric,selfMagnetic,p.deferredSelfHalf);
  q.first=p;
@@ -257,12 +296,15 @@ void ConservativeSourceCoupling::pushSplitLeapfrog(RelativisticParticleSI& p,
 
  bool forwarded=false;
  if(s.fringeSteps && dt==fieldDt) {
+   forward_planar_orbit::AcceptedOrbit orbit;
    double x[3],u[3];
    for(unsigned d=0;d<3;++d) { x[d]=p.position[d]; u[d]=p.properVelocity[d]; }
-   forwarded=forward_planar_orbit::advance(s.forwardPlanar,x,u,time,dt,p.charge,p.mass,SI::c);
+   forwarded=forward_planar_orbit::advance(s.forwardPlanar,x,u,time,dt,p.charge,p.mass,SI::c,
+     observer ? &orbit : nullptr);
    if(forwarded) {
      for(unsigned d=0;d<3;++d) { p.position[d]=x[d]; p.properVelocity[d]=u[d]; }
      q.forwardRoute=Impl::ForwardRoute::AnalyticOrDrift;
+     if (observer) observeAnalyticOrbit(orbit,radiationStart,p,time,dt,s.radiationSamples,*observer);
    }
  }
  if(!forwarded) {
@@ -292,6 +334,14 @@ void ConservativeSourceCoupling::pushSplitLeapfrog(RelativisticParticleSI& p,
      }
      signedBorisKick(p,electric,magnetic,h);
      RelativisticBorisPusher::pushPosition(p.position,p.properVelocity,.5*h);
+     if (observer) {
+       const Double begin=time+step*h;
+       const Double end=step+1==count ? time+dt : time+(step+1)*h;
+       if (!(end>begin))
+         throw std::runtime_error("Numerical LW trajectory sampling is below time precision");
+       observer->observe(radiationStart,p,begin,end,nullptr);
+       radiationStart=p;
+     }
    }
  }
  if(s.planarWorkAudit.is_open()) {
@@ -415,8 +465,9 @@ RelativisticParticleSI ConservativeSourceCoupling::leapfrogSynchronizedParticle(
 void ConservativeSourceCoupling::push(RelativisticParticleSI& p,const SIFieldSourceSet& sources,const BoostFrameTransform& frame,Double time,Double dt,unsigned steps,Double* prescribed,BorisWork* work,ParticleSubstepObserver* observer){auto& s=*impl_;
  if(s.leapfrog) {
    if(s.splitExternal()) {
-     if(prescribed || work || observer) throw std::logic_error("External split prototype requires ordinary diagnostics");
-     pushSplitLeapfrog(p,sources,frame,time,dt);
+     if(prescribed || work)
+       throw std::logic_error("External split does not support substep work diagnostics");
+     pushSplitLeapfrog(p,sources,frame,time,dt,observer);
      return;
    }
    return pushLeapfrog(p,sources,frame,time,dt,prescribed,work,observer);
